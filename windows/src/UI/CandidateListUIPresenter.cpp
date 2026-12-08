@@ -3,6 +3,7 @@
 #include "Private.h"
 #include "MetasequoiaIME.h"
 #include "CandidateListUIPresenter.h"
+#include "CandidateUiLessPolicy.h"
 #include "CompositionProcessorEngine.h"
 #include "MetasequoiaIMEBaseStructure.h"
 #include "define.h"
@@ -15,7 +16,6 @@
 #include <winuser.h>
 #include "Ipc.h"
 #include "fmt/xchar.h"
-#include "../Utils/PerfTimer.h"
 
 //////////////////////////////////////////////////////////////////////
 //
@@ -32,13 +32,18 @@ const int MOVETO_BOTTOM = -1;
 //
 // _HandleCandidateFinalize
 //
+// 候选上屏的唯一入口：空格、数字键、鼠标点选都经 CKeyStateCandidate 的
+// HandleKeyFinalizeCandidatelist / HandleKeyConvert 走到这里。文本按下面的顺序落盘：
+//   组合存在     → _InsertTextToComposition（整段写进预编辑，_HandleCompleteCommitFirst 结束组合）
+//   组合不存在   → _AddComposingAndChar
+//   含换行的候选 → _CommitMultilineCandidate（清空并结束组合后逐行写文档）
+//
 //----------------------------------------------------------------------------
 
 HRESULT CMetasequoiaIME::_HandleCandidateFinalize(TfEditCookie ec, _In_ ITfContext *pContext, uint64_t requestId,
                                                   const std::wstring &prefetchedText)
 {
     HRESULT hr = S_OK;
-    PerfTimer finalizeTimer;
 
     CStringRange keyStrokebuffer = _pCompositionProcessorEngine->GetKeystrokeBuffer();
     DWORD_PTR keystrokeBufLen = keyStrokebuffer.GetLength();
@@ -46,18 +51,19 @@ HRESULT CMetasequoiaIME::_HandleCandidateFinalize(TfEditCookie ec, _In_ ITfConte
     CStringRange candidateString(keyStrokebuffer);
     const std::wstring &pendingCommitCandidate = prefetchedText;
 
-    // _pCandidateListUIPresenter would be null in uwp/metro apps
-    if (nullptr == _pCandidateListUIPresenter)
-    {
-        // goto NoPresenter;
-    }
+    // _pCandidateListUIPresenter is null in uwp/metro apps; the commit path below does not
+    // need it, so there is nothing to branch on here.
 
     if (candidateLen)
     {
         if (!pendingCommitCandidate.empty())
         {
+            if (pendingCommitCandidate.find(L'\n') != std::wstring::npos)
+            {
+                // 多行快捷短语：整段塞进组合后 Chromium 系宿主（QQ、Electron）会重排内容。
+                return _CommitMultilineCandidate(ec, pContext, pendingCommitCandidate);
+            }
             candidateString.Set(pendingCommitCandidate.c_str(), pendingCommitCandidate.length());
-            PerfTimer insertTextTimer;
             hr = _InsertTextToComposition(ec, pContext, &candidateString);
             if (FAILED(hr))
             {
@@ -68,7 +74,6 @@ HRESULT CMetasequoiaIME::_HandleCandidateFinalize(TfEditCookie ec, _In_ ITfConte
                 return hr;
             }
 
-            PerfTimer completeTimer;
             _HandleCompleteCommitFirst(ec, pContext);
             return hr;
         }
@@ -78,29 +83,91 @@ HRESULT CMetasequoiaIME::_HandleCandidateFinalize(TfEditCookie ec, _In_ ITfConte
         const bool hasPrefetchedServerCandidate = _TakePendingServerCandidate(&serverMsgType, &serverCandidateString);
         if (!hasPrefetchedServerCandidate)
         {
-            PerfTimer pipeReadTimer;
-            struct FanyImeNamedpipeDataToTsf *receivedData = TryReadDataFromServerPipeWithTimeout(requestId);
+            struct FanyImeNamedpipeDataToTsf *receivedData = nullptr;
+            const CommitReplyWaitStatus replyStatus =
+                TryReadCommitReplyFromServerPipe(requestId, _SessionCommitReplyWaitMs(), &receivedData);
+            if (replyStatus == CommitReplyWaitStatus::NotReady)
+            {
+                // The transport is healthy and the reply is simply not here yet.
+                // Apply nothing; the edit session's completion hook hands this
+                // request back to the cooperative poll. The Server may still be
+                // answering it, so tearing the session down would drop a key it
+                // is about to commit.
+                return FANY_S_COMMIT_REPLY_NOT_READY;
+            }
             serverMsgType = receivedData->msg_type;
             serverCandidateString = receivedData->candidate_string;
         }
 
         if (serverMsgType == Global::DataFromServerMsgType::TransportUnavailable)
         {
-            // Transport state is never candidate text.  Propagate failure so
-            // the exact deferred key remains owned and is replayed only after
-            // the replacement focus/session fence is ready.
-            return HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
+            // Transport state is never candidate text. Either way the key is
+            // dropped with the composition and the transport is reset. One
+            // that was delivered may already have committed on the Server, so
+            // it is reported as ambiguous and is never sent again.
+            return IsDeliveredServerRequestId(requestId) ? FANY_E_COMMIT_REPLY_AMBIGUOUS
+                                                         : HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
         }
         if (serverMsgType == Global::DataFromServerMsgType::OutofRange) // Candidate index out of range
         {
             return hr;
         }
-        else if (serverMsgType == Global::DataFromServerMsgType::Normal) // 只有正常情况下才会上屏
+        else if (serverMsgType == Global::DataFromServerMsgType::CompositionRestored)
         {
+            // The Server kept the composition alive (a pinned segment, a closed
+            // list, a retracted syllable) and answered with its own copy. Rebuild
+            // TSF's state from that payload -- finalizing here would end the whole
+            // composition while the Server is still composing.
+            return _HandleApplyCompositionRestore(ec, pContext, serverCandidateString);
+        }
+        else if (serverMsgType == Global::DataFromServerMsgType::Preedit)
+        {
+            // Same rule for a Preedit answer: it describes an ongoing composition,
+            // never a commit. Hand it to the input worker instead of finalizing.
+            GlobalIme::pending_create_word_preedit = serverCandidateString;
+            return _HandleCompositionInputWorker(_pCompositionProcessorEngine, ec, pContext, FANY_IME_NO_REQUEST_ID);
+        }
+        else if (serverMsgType == Global::DataFromServerMsgType::CommitExactText)
+        {
+            // The Server named the exact text to commit: insert that, never the
+            // local keystroke buffer, then let the common finalize below finish.
             GlobalIme::word_for_creating_word = L"";
             GlobalIme::pending_create_word_preedit.clear();
+            if (serverCandidateString.find(L'\n') != std::wstring::npos)
+            {
+                return _CommitMultilineCandidate(ec, pContext, serverCandidateString);
+            }
             candidateString.Set(serverCandidateString.c_str(), serverCandidateString.length());
-            PerfTimer insertTextTimer;
+            hr = _InsertTextToComposition(ec, pContext, &candidateString);
+            if (FAILED(hr))
+            {
+                hr = _AddComposingAndChar(ec, pContext, &candidateString);
+            }
+            if (FAILED(hr))
+            {
+                return hr;
+            }
+        }
+        else if (serverMsgType == Global::DataFromServerMsgType::Normal) // 只有正常情况下才会上屏
+        {
+            std::wstring commitText = serverCandidateString;
+            if (commitText.empty() && keystrokeBufLen > 0 && _IsComposing())
+            {
+                // The Server cleared its composition but named no text. Commit
+                // the local preedit so both sides end the composition with the
+                // same content; an empty commit would delete the typed letters.
+                DebugTsfIssue47(L"commit-empty-candidate-guard", requestId, 0, L'\0', CATEGORY_CANDIDATE,
+                                FUNCTION_FINALIZE_CANDIDATELIST, 1, TRUE,
+                                _pCompositionProcessorEngine->GetVirtualKeyLength(), S_FALSE);
+                commitText = GlobalIme::word_for_creating_word + keyStrokebuffer.ToWString();
+            }
+            GlobalIme::word_for_creating_word = L"";
+            GlobalIme::pending_create_word_preedit.clear();
+            if (commitText.find(L'\n') != std::wstring::npos)
+            {
+                return _CommitMultilineCandidate(ec, pContext, commitText);
+            }
+            candidateString.Set(commitText.c_str(), commitText.length());
             hr = _InsertTextToComposition(ec, pContext, &candidateString);
             if (FAILED(hr))
             {
@@ -114,68 +181,15 @@ HRESULT CMetasequoiaIME::_HandleCandidateFinalize(TfEditCookie ec, _In_ ITfConte
         /* 处理造词的逻辑 */
         else if (serverMsgType == Global::DataFromServerMsgType::NeedToCreateWord)
         {
-            std::wstring data = serverCandidateString;
-            const size_t separator = data.find(L'\t');
-            if (separator != std::wstring::npos)
+            CreatingWordPayload payload;
+            if (ParseCreatingWordPayload(serverCandidateString, payload))
             {
-                std::wstring remainingRawInput = data.substr(0, separator);
-                std::wstring rest = data.substr(separator + 1);
-                const size_t secondSeparator = rest.find(L'\t');
-                std::wstring curWord;
-                std::wstring displayPreedit;
-                if (secondSeparator == std::wstring::npos)
-                {
-                    curWord = rest;
-                }
-                else
-                {
-                    curWord = rest.substr(0, secondSeparator);
-                    displayPreedit = rest.substr(secondSeparator + 1);
-                }
-                GlobalIme::word_for_creating_word = curWord;
-                if (GlobalSettings::getTsfPreeditStyle() == GlobalSettings::TsfPreeditStyle::Pinyin)
-                {
-                    GlobalIme::pending_create_word_preedit = displayPreedit;
-                }
-                else
-                {
-                    GlobalIme::pending_create_word_preedit.clear();
-                }
-                CCompositionProcessorEngine *pCompositionProcessorEngine = nullptr;
-                pCompositionProcessorEngine = _pCompositionProcessorEngine;
-
-                DWORD_PTR vKeyLen = pCompositionProcessorEngine->GetVirtualKeyLength();
-
-                for (DWORD_PTR i = 0; i < vKeyLen; i++)
-                {
-                    DWORD_PTR curVkeyLen = pCompositionProcessorEngine->GetVirtualKeyLength();
-                    if (curVkeyLen)
-                    {
-                        pCompositionProcessorEngine->RemoveVirtualKey(curVkeyLen - 1);
-                    }
-                }
-                for (DWORD_PTR i = 0; i < remainingRawInput.length(); i++)
-                {
-                    pCompositionProcessorEngine->AddVirtualKey(remainingRawInput[i]);
-                }
-
-                if (pCompositionProcessorEngine->GetVirtualKeyLength())
-                {
-                    _HandleCompositionInputWorker(pCompositionProcessorEngine, ec, pContext, FANY_IME_NO_REQUEST_ID);
-                }
-                else
-                {
-                    GlobalIme::pending_create_word_preedit.clear();
-                    _HandleCancel(ec, pContext);
-                }
+                (void)_ApplyCreatingWordPayload(ec, pContext, payload);
             }
             return hr;
         }
     }
 
-NoPresenter:
-
-    PerfTimer completeTimer;
     _HandleCompleteCommitFirst(ec, pContext);
 
     return hr;
@@ -209,11 +223,6 @@ HRESULT CMetasequoiaIME::_HandleCandidateFinalizeForVKReturn(TfEditCookie ec, _I
     CStringRange candidateString;
     candidateString.Set(commitText.c_str(), candidateLen);
 
-    if (nullptr == _pCandidateListUIPresenter)
-    {
-        // goto NoPresenter;
-    }
-
     if (candidateLen)
     {
         hr = _AddComposingAndChar(ec, pContext, &candidateString);
@@ -225,8 +234,6 @@ HRESULT CMetasequoiaIME::_HandleCandidateFinalizeForVKReturn(TfEditCookie ec, _I
 
         committedLastChar = candidateString.Get()[candidateLen - 1];
     }
-
-NoPresenter:
 
     _HandleComplete(ec, pContext);
 
@@ -813,6 +820,9 @@ HRESULT CCandidateListUIPresenter::_StartCandidateList(TfClientId tfClientId, _I
 
     HRESULT hr = E_FAIL;
 
+    // A failed previous start may have left the one-shot request armed.
+    _requestUiLessPageOnStart = FALSE;
+
     if (FAILED(_StartLayout(pContextDocument, ec, pRangeComposition)))
     {
         goto Exit;
@@ -828,6 +838,21 @@ HRESULT CCandidateListUIPresenter::_StartCandidateList(TfClientId tfClientId, _I
         Global::Point[0] = anchor.x;
         Global::Point[1] = anchor.y;
         _LayoutChangeNotification(&rcTextExt);
+    }
+
+    // BeginUIElement has just learned that this host draws candidates itself,
+    // but the key that started the composition went out before that answer was
+    // known. Ask the Server for this composition's page now; without it the
+    // first character sits in the preedit with no candidate list.
+    if (_requestUiLessPageOnStart)
+    {
+        _requestUiLessPageOnStart = FALSE;
+        CCompositionProcessorEngine *pEngine = _pTextService ? _pTextService->GetCompositionProcessorEngine() : nullptr;
+        if (!_isShowMode && pEngine && pEngine->GetVirtualKeyLength() > 0)
+        {
+            WriteCandidateUiPayload(0b111111);
+            SendShowCandidateWndEventToUIProcess();
+        }
     }
 
     hr = S_OK;
@@ -848,26 +873,15 @@ Exit:
 
 void CCandidateListUIPresenter::_EndCandidateList()
 {
-    PerfTimer timer;
-    const bool hadUiElement = (_uiElementId != static_cast<DWORD>(-1));
-    const bool hadUiSession = (_candidateUiSessionActive != FALSE);
-    PerfTimer endUiTimer;
     EndUIElement();
-    double endUiElapsedMs = endUiTimer.ElapsedMs();
 
-    PerfTimer endSessionTimer;
     EndCandidateUiSession();
-    double endSessionElapsedMs = endSessionTimer.ElapsedMs();
 
-    PerfTimer clearStateTimer;
     _candidateState.Clear();
     _candidateWindowVisible = FALSE;
     _lastUiLessCandidatePage.clear();
-    double clearStateElapsedMs = clearStateTimer.ElapsedMs();
 
-    PerfTimer endLayoutTimer;
     _EndLayout();
-    double endLayoutElapsedMs = endLayoutTimer.ElapsedMs();
 }
 
 void CCandidateListUIPresenter::_PrepareForAsyncCleanup()
@@ -886,7 +900,6 @@ void CCandidateListUIPresenter::_NotifyUI()
         // UILess: host draws via ITfUIElementSink — never raise an IME HWND.
         return;
     }
-    PerfTimer timer;
     if (_candidateUiSessionActive)
     {
         UpdateCandidateUiSession();
@@ -906,31 +919,23 @@ void CCandidateListUIPresenter::_NotifyUI()
 void CCandidateListUIPresenter::_SetText(_In_ CMetasequoiaImeArray<CCandidateListItem> *pCandidateList,
                                          BOOL isAddFindKeyCode)
 {
-    PerfTimer timer;
     if (!_isShowMode)
     {
         // Prefer the synchronous UiLessComposition pipe payload (already applied
         // via _ApplyUiLessCandidatePage). Fall back to shared memory if needed.
+        // Never to pCandidateList: that is the local engine's placeholder, not the Server's candidates, and a host
+        // draws it as one garbled entry.
         if (_candidateState.GetCount() == 0)
         {
             _LoadUiLessCandidatesFromSharedMemory();
-        }
-        if (_candidateState.GetCount() == 0 && pCandidateList != nullptr && pCandidateList->Count() != 0)
-        {
-            AddCandidateToCandidateListUI(pCandidateList, isAddFindKeyCode);
-            SetPageIndexWithScrollInfo(pCandidateList);
         }
         _NotifyUiLessHost();
         return;
     }
 
-    PerfTimer addCandidateTimer;
     AddCandidateToCandidateListUI(pCandidateList, isAddFindKeyCode);
-    double addCandidateElapsedMs = addCandidateTimer.ElapsedMs();
 
-    PerfTimer setPageIndexTimer;
     SetPageIndexWithScrollInfo(pCandidateList);
-    double setPageIndexElapsedMs = setPageIndexTimer.ElapsedMs();
 
     _NotifyUI();
 }
@@ -991,6 +996,8 @@ void CCandidateListUIPresenter::SetPageIndexWithScrollInfo(       //
 void CCandidateListUIPresenter::_ClearList()
 {
     _candidateState.Clear();
+    // An emptied list must reload even when the Server's page text is unchanged.
+    _lastUiLessCandidatePage.clear();
 }
 
 //+---------------------------------------------------------------------------
@@ -1105,7 +1112,6 @@ void CCandidateListUIPresenter::_MoveWindowToTextExt()
 VOID CCandidateListUIPresenter::_LayoutChangeNotification(_In_ RECT *lpRect)
 {
     lpRect;
-    PerfTimer timer;
     if (_asyncCleanupPending || !_candidateUiSessionActive)
     {
         // In UWP, layout updates can still arrive after candidate UI teardown; ignore them so the window stays hidden.
@@ -1122,7 +1128,6 @@ VOID CCandidateListUIPresenter::_LayoutChangeNotification(_In_ RECT *lpRect)
 
 VOID CCandidateListUIPresenter::_LayoutDestroyNotification()
 {
-    PerfTimer timer;
     if (_asyncCleanupPending)
     {
         return;
@@ -1344,20 +1349,37 @@ HRESULT CCandidateListUIPresenter::BeginUIElement()
 
     ITfUIElementMgr *pUIElementMgr = nullptr;
     hr = pThreadMgr->QueryInterface(IID_ITfUIElementMgr, (void **)&pUIElementMgr);
+    HRESULT beginHr = E_NOINTERFACE;
     if (hr == S_OK)
     {
-        pUIElementMgr->BeginUIElement(this, &_isShowMode, &_uiElementId);
+        beginHr = pUIElementMgr->BeginUIElement(this, &_isShowMode, &_uiElementId);
         pUIElementMgr->Release();
     }
+    const BOOL hostShow = _isShowMode;
+
+    // The first key of this composition was already sent to the Server before
+    // this callback could report who draws the candidate UI. Remember whether
+    // the session was already known to be UI-less, so the caller can fetch the
+    // page that the skipped key never built.
+    const bool wasUiLess = Global::IsUiLessMode();
 
     // Hosts that activate with TF_TMF_UIELEMENTENABLEDONLY (typical for games)
     // must never get an IME-owned candidate HWND, even if BeginUIElement left
-    // pbShow TRUE.
-    if (_pTextService->_IsUiLessMode())
-    {
-        _isShowMode = FALSE;
-    }
-    Global::CandidateUiLessMode = (_isShowMode == FALSE);
+    // pbShow TRUE. A host that answers pbShow=FALSE also owns its rendering,
+    // whatever the activation flags said: that answer is per composition and
+    // is the one that describes the text the user is typing now.
+    const bool imeDrawsElement = CandidateUiLessPolicy::ImeDrawsElement(hostShow != FALSE, Global::IgnoreHostUiLess,
+                                                                        _pTextService->_IsUiLessMode() != FALSE);
+    _isShowMode = imeDrawsElement ? TRUE : FALSE;
+    Global::CandidateUiLessMode = (imeDrawsElement == false);
+    _requestUiLessPageOnStart =
+        CandidateUiLessPolicy::ShouldRequestPageAfterBegin(wasUiLess, imeDrawsElement) ? TRUE : FALSE;
+    QueueTsfHostWindowDiagnostic(
+        L"begin-ui-element",
+        fmt::format(L"hr={:#x} host_pbShow={} element_id={} activate_flags={:#x} uielement_enabled_only={} "
+                    L"uiless_ignored={} final_show={} host_uiless={}",
+                    static_cast<unsigned>(beginHr), hostShow, _uiElementId, _pTextService->_dwActivateFlags,
+                    _pTextService->_IsUiLessMode(), Global::IgnoreHostUiLess, _isShowMode, Global::HostUiLessMode));
 
 Exit:
     return hr;
@@ -1383,7 +1405,15 @@ HRESULT CCandidateListUIPresenter::EndUIElement()
         _uiElementId = static_cast<DWORD>(-1);
     }
 
+    // Cleared here on purpose: the next composition's first key is sent before
+    // its BeginUIElement can report who draws the candidates, so the key must
+    // not inherit the previous composition's answer. BeginUIElement re-arms it
+    // and _StartCandidateList requests the page the key could not build.
     Global::CandidateUiLessMode = false;
+    // The next candidate session may talk to a restarted Server, whose generations start over.
+    _lastUiLessGeneration = 0;
+    _serverUiLessPageSeen = false;
+    QueueTsfHostWindowDiagnostic(L"end-ui-element", fmt::format(L"hr={:#x}", static_cast<unsigned>(hr)));
 
 Exit:
     return hr;
@@ -1391,12 +1421,10 @@ Exit:
 
 void CCandidateListUIPresenter::WriteCandidateUiPayload(_In_ UINT writeFlag)
 {
-    PerfTimer timer;
     CStringRange keyStringBuffer = _pTextService->GetCompositionProcessorEngine()->GetKeystrokeBuffer();
     std::wstring pinyinString(keyStringBuffer.Get(), keyStringBuffer.GetLength());
     Global::PinyinLength = static_cast<int>(pinyinString.length());
 
-    PerfTimer writeTimer;
     WriteDataToSharedMemory(   //
         Global::Keycode,       //
         Global::wch,           //
@@ -1414,13 +1442,8 @@ void CCandidateListUIPresenter::BeginCandidateUiSession()
     {
         return;
     }
-    PerfTimer timer;
-    PerfTimer writePayloadTimer;
     WriteCandidateUiPayload(0b111111);
-    double writePayloadElapsedMs = writePayloadTimer.ElapsedMs();
-    PerfTimer sendEventTimer;
-    SendShowCandidateWndEventToUIProcess();
-    double sendEventElapsedMs = sendEventTimer.ElapsedMs();
+    _RecordSentCaretPoint(SendShowCandidateWndEventToUIProcess() == 0);
     _candidateUiSessionActive = TRUE;
 }
 
@@ -1430,34 +1453,36 @@ void CCandidateListUIPresenter::UpdateCandidateUiSession()
     {
         return;
     }
-    PerfTimer timer;
-    PerfTimer writePayloadTimer;
     WriteCandidateUiPayload(0b111111);
-    double writePayloadElapsedMs = writePayloadTimer.ElapsedMs();
-    PerfTimer sendEventTimer;
-    SendShowCandidateWndEventToUIProcess();
-    double sendEventElapsedMs = sendEventTimer.ElapsedMs();
+    _RecordSentCaretPoint(SendShowCandidateWndEventToUIProcess() == 0);
 }
 
 void CCandidateListUIPresenter::MoveCandidateUiSession()
 {
-    PerfTimer timer;
     if (_asyncCleanupPending || !_candidateUiSessionActive || !_isShowMode)
     {
         // UILess hosts draw candidates themselves; never chase an IME HWND.
         return;
     }
-    PerfTimer writePayloadTimer;
+    if (_hasSentCaretPoint && _sentCaretPoint[0] == Global::Point[0] && _sentCaretPoint[1] == Global::Point[1])
+    {
+        // Server already holds this caret; a Move would only be coalesced there.
+        return;
+    }
     WriteCandidateUiPayload(0b001000);
-    double writePayloadElapsedMs = writePayloadTimer.ElapsedMs();
-    PerfTimer sendEventTimer;
-    SendMoveCandidateWndEventToUIProcess();
-    double sendEventElapsedMs = sendEventTimer.ElapsedMs();
+    _RecordSentCaretPoint(SendMoveCandidateWndEventToUIProcess() == 0);
+}
+
+void CCandidateListUIPresenter::_RecordSentCaretPoint(bool sent)
+{
+    // A frame that did not reach Server must not suppress the next attempt.
+    _hasSentCaretPoint = sent;
+    _sentCaretPoint[0] = Global::Point[0];
+    _sentCaretPoint[1] = Global::Point[1];
 }
 
 void CCandidateListUIPresenter::_ReplaceCandidateListFromPage(_In_ const std::wstring &page)
 {
-    const UINT previousSelection = _candidateState.GetSelection();
     _candidateState.Clear();
     _lastUiLessCandidatePage = page;
 
@@ -1492,7 +1517,9 @@ void CCandidateListUIPresenter::_ReplaceCandidateListFromPage(_In_ const std::ws
         pageIndexSource.Append();
     }
     SetPageIndexWithScrollInfo(&pageIndexSource);
-    _candidateState.SetSelectionSilently(previousSelection < count ? static_cast<int>(previousSelection) : 0);
+    // A different page means the Server rebuilt it, and every rebuild highlights the first item. Keeping the old
+    // index would show the host one highlight while Space commits another.
+    _candidateState.SetSelectionSilently(0);
 }
 
 void CCandidateListUIPresenter::_ApplyUiLessCandidatePage(_In_ const std::wstring &page, int selectedIndex)
@@ -1518,29 +1545,25 @@ bool CCandidateListUIPresenter::_ConsumeUiLessCompositionReply(uint64_t requestI
         return false;
     }
 
-    const std::wstring payload(receivedData->candidate_string);
-    std::wstring page;
-    int selection = 0;
-    const size_t firstTab = payload.find(L'\t');
-    if (firstTab == std::wstring::npos)
+    if (_ApplyUiLessPayload(FanyImeUiLessPage::Parse(receivedData->candidate_string)))
     {
-        page = payload;
+        _NotifyUiLessHost();
     }
-    else
+    return true;
+}
+
+bool CCandidateListUIPresenter::_ApplyUiLessPayload(_In_ const FanyImeUiLessPage::Payload &payload)
+{
+    if (!FanyImeUiLessPage::IsCurrent(payload.generation, _lastUiLessGeneration))
     {
-        const size_t secondTab = payload.find(L'\t', firstTab + 1);
-        if (secondTab == std::wstring::npos)
-        {
-            page = payload.substr(firstTab + 1);
-        }
-        else
-        {
-            page = payload.substr(firstTab + 1, secondTab - firstTab - 1);
-            selection = _wtoi(payload.c_str() + secondTab + 1);
-        }
+        return false;
     }
-    _ApplyUiLessCandidatePage(page, selection);
-    _NotifyUiLessHost();
+    if (payload.generation != 0)
+    {
+        _lastUiLessGeneration = payload.generation;
+    }
+    _serverUiLessPageSeen = _serverUiLessPageSeen || payload.hasPage;
+    _ApplyUiLessCandidatePage(payload.page, payload.selection);
     return true;
 }
 
@@ -1554,7 +1577,7 @@ void CCandidateListUIPresenter::_NotifyUiLessHost()
 void CCandidateListUIPresenter::_LoadUiLessCandidatesFromSharedMemory()
 {
     std::wstring page;
-    if (!TryReadCandidatePageFromSharedMemory(&page) || page == _lastUiLessCandidatePage)
+    if (!_serverUiLessPageSeen || !TryReadCandidatePageFromSharedMemory(&page) || page == _lastUiLessCandidatePage)
     {
         return;
     }
@@ -1614,14 +1637,12 @@ void CCandidateListUIPresenter::_RequestCancelComposition()
 
 void CCandidateListUIPresenter::EndCandidateUiSession()
 {
-    PerfTimer timer;
     if (!_candidateUiSessionActive)
     {
         return;
     }
 
-    PerfTimer sendEventTimer;
     SendHideCandidateWndEventToUIProcess();
-    double sendEventElapsedMs = sendEventTimer.ElapsedMs();
     _candidateUiSessionActive = FALSE;
+    _hasSentCaretPoint = false;
 }

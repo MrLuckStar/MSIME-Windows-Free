@@ -1,11 +1,12 @@
 #include "tests/includes/test_framework.h"
 #include "tests/includes/test_utf8_path.h"
-#include "MetasequoiaImeEngine/japanese/romaji_converter.h"
-#include "MetasequoiaImeEngine/japanese/japanese_sentence_decoder.h"
-#include "MetasequoiaImeEngine/japanese/japanese_matrix_search.h"
-#include "MetasequoiaImeEngine/providers/japanese_candidate_provider.h"
-#include "MetasequoiaImeEngine/schemes/japanese_romaji_scheme.h"
+#include "engine/japanese/romaji_converter.h"
+#include "engine/japanese/japanese_sentence_decoder.h"
+#include "engine/japanese/japanese_matrix_search.h"
+#include "engine/providers/japanese_candidate_provider.h"
+#include "engine/schemes/japanese_romaji_scheme.h"
 #include "src/session/engine_input_session.h"
+#include "ipc/input_key_policy.h"
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -15,13 +16,19 @@
 
 namespace
 {
+UINT VirtualKeyForRomajiChar(char ch)
+{
+    if (ch == '-')
+        return 0xBD; // VK_OEM_MINUS
+    if (ch == '\'')
+        return 0xDE; // VK_OEM_7
+    return static_cast<UINT>(static_cast<unsigned char>(std::toupper(static_cast<unsigned char>(ch))));
+}
+
 void InputRomaji(JapaneseRomajiScheme &scheme, const std::string &keys)
 {
     for (const char ch : keys)
-    {
-        const char upper = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-        scheme.handle_key(static_cast<UINT>(upper), 0, static_cast<WCHAR>(ch));
-    }
+        scheme.handle_key(VirtualKeyForRomajiChar(ch), 0, static_cast<WCHAR>(ch));
 }
 
 bool ContainsWord(const std::vector<WordItem> &items, const std::string &word)
@@ -38,7 +45,7 @@ size_t WordIndex(const std::vector<WordItem> &items, const std::string &word)
 
 std::filesystem::path CreateJapaneseDatabase()
 {
-    const auto path = std::filesystem::temp_directory_path() / "msime-japanese-provider-test.db";
+    const auto path = test::TempRoot() / "msime-japanese-provider-test.db";
     std::filesystem::remove(path);
     sqlite3 *db = nullptr;
     if (sqlite3_open(test::Utf8(path).c_str(), &db) != SQLITE_OK)
@@ -60,12 +67,70 @@ std::filesystem::path CreateJapaneseDatabase()
 TEST_CASE(JapaneseRomajiConvertsCommonImeSpellings)
 {
     REQUIRE_EQ(japanese::ConvertRomaji("nihongo").hiragana, std::string("にほんご"));
-    REQUIRE_EQ(japanese::ConvertRomaji("konnichiha").hiragana, std::string("こんにちは"));
+    REQUIRE_EQ(japanese::ConvertRomaji("konnnichiha").hiragana, std::string("こんにちは"));
+    REQUIRE_EQ(japanese::ConvertRomaji("kon'nichiha").hiragana, std::string("こんにちは"));
+    REQUIRE_EQ(japanese::ConvertRomaji("konnichiha").hiragana, std::string("こんいちは"));
     REQUIRE_EQ(japanese::ConvertRomaji("gakkou").hiragana, std::string("がっこう"));
     REQUIRE_EQ(japanese::ConvertRomaji("shin'you").hiragana, std::string("しんよう"));
     REQUIRE_EQ(japanese::HiraganaToKatakana("にほんご"), std::string("ニホンゴ"));
     REQUIRE_EQ(japanese::HiraganaToRomaji("かわいい"), std::string("kawaii"));
     REQUIRE_EQ(japanese::HiraganaToRomaji("にほんご"), std::string("nihongo"));
+}
+
+TEST_CASE(JapaneseRomajiLongVowelKeyTypesChounpu)
+{
+    // "コーヒー" 里的 "ー" 就是 P 右上角的 '-' 键。
+    REQUIRE_EQ(japanese::ConvertRomaji("ko-hi-").hiragana, std::string("こーひー"));
+    REQUIRE(japanese::ConvertRomaji("ko-hi-").complete);
+    REQUIRE_EQ(japanese::HiraganaToKatakana("こーひー"), std::string("コーヒー"));
+    REQUIRE_EQ(japanese::ConvertRomaji("ra-men").hiragana, std::string("らーめん"));
+    // '-' 不是元音，前面的单个 n 要收成 ん。
+    REQUIRE_EQ(japanese::ConvertRomaji("n-").hiragana, std::string("んー"));
+    REQUIRE_EQ(japanese::HiraganaToRomaji("コーヒー"), std::string("ko-hi-"));
+}
+
+TEST_CASE(JapaneseRomajiSchemeAcceptsLongVowelKeyInsteadOfPaging)
+{
+    JapaneseRomajiScheme scheme;
+    InputRomaji(scheme, "ko-hi-");
+    const auto request = scheme.build_request();
+    REQUIRE(request.valid);
+    REQUIRE_EQ(request.raw_input, std::string("ko-hi-"));
+    REQUIRE_EQ(request.segmentation, std::string("こーひー"));
+    REQUIRE_EQ(request.key_strokes.size(), static_cast<size_t>(6));
+
+    // 服务端回填编码（造词、光标编辑）时也必须保留 '-'。
+    scheme.set_raw_input("ko-hi-", "ko-hi-");
+    REQUIRE_EQ(scheme.get_preedit(), std::string("ko-hi-"));
+}
+
+TEST_CASE(JapaneseRomajiSchemeStartsCompositionFromBareLongVowelKey)
+{
+    // 空编码下单独按 '-' 也要起头组合，好让候选框弹出来。
+    JapaneseRomajiScheme scheme;
+    InputRomaji(scheme, "-");
+    const auto request = scheme.build_request();
+    REQUIRE(request.valid);
+    REQUIRE_EQ(request.raw_input, std::string("-"));
+    REQUIRE_EQ(request.segmentation, std::string("ー"));
+}
+
+TEST_CASE(JapaneseProviderOffersChounpuThenPlainHyphenForBareMinus)
+{
+    const auto path = CreateJapaneseDatabase();
+    {
+        JapaneseCandidateProvider provider(test::Utf8(path));
+        QueryRequest request;
+        request.scheme = SchemeType::JapaneseRomaji;
+        request.raw_input = "-";
+        request.raw_input_with_cases = "-";
+        request.valid = true;
+        const auto candidates = provider.query(request);
+        REQUIRE_EQ(candidates.size(), static_cast<size_t>(2));
+        REQUIRE_EQ(candidates[0].word, std::string("ー"));
+        REQUIRE_EQ(candidates[1].word, std::string("-"));
+    }
+    std::filesystem::remove(path);
 }
 
 TEST_CASE(JapaneseRomajiSchemePreservesTypedCodeAndShowsKanaSegmentation)
@@ -266,4 +331,39 @@ TEST_CASE(JapaneseSentenceDecoderReadsGeneratedMozcModelWhenAvailable)
     for (const auto &candidate : candidates)
         found = found || candidate.text == "日本語";
     REQUIRE(found);
+}
+
+TEST_CASE(TemporaryJapaneseLongVowelsPreserveChineseSession)
+{
+    EngineInputSession chinese(SchemeType::Quanpin);
+    chinese.handle_key('N', 0, L'n');
+    chinese.handle_key('I', 0, L'i');
+    EngineInputSession temporary(SchemeType::JapaneseRomaji);
+    std::string display_raw = "R";
+    for (const char ch : std::string("ko-hi-"))
+    {
+        const auto key = VirtualKeyForRomajiChar(ch);
+        const bool mode = FanyImeTemporaryJapanese::IsMode(false, FanyImeTemporaryJapanese::Allowed, display_raw.data(),
+                                                           display_raw.size());
+        const auto route = FanyImeIpc::ResolveJapaneseKeyRoute(mode, key, static_cast<WCHAR>(ch), 0, true);
+        if (ch == '-')
+        {
+            REQUIRE(route.long_vowel && route.suppress_paging);
+            REQUIRE_EQ(FanyImeIpc::WordToCharacterDirection(key, ch, 0, true, true, route.long_vowel), 0);
+            REQUIRE(FanyImeIpc::ShouldSendCompositionReply(false, false, false, route.long_vowel));
+        }
+        temporary.handle_key(key, 0, static_cast<WCHAR>(ch));
+        display_raw += ch;
+    }
+    REQUIRE_EQ(temporary.get_pinyin_sequence_with_cases(), std::string("ko-hi-"));
+    REQUIRE_EQ(chinese.get_pinyin_sequence_with_cases(), std::string("ni"));
+    REQUIRE_EQ(japanese::ConvertRomaji(temporary.get_pinyin_sequence_with_cases()).hiragana, std::string("こーひー"));
+    JapaneseCandidateProvider provider;
+    QueryRequest request;
+    request.scheme = SchemeType::JapaneseRomaji;
+    request.raw_input = "ko-hi-";
+    request.raw_input_with_cases = "ko-hi-";
+    request.valid = true;
+    const auto candidates = provider.query(request);
+    REQUIRE(ContainsWord(candidates, "コーヒー"));
 }

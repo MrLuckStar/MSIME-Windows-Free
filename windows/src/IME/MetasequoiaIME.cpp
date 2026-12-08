@@ -19,17 +19,16 @@
 #include "Ipc.h"
 #include "CommonUtils.h"
 #include "Global/FanyDefines.h"
+#include "Global/GameCompat.h"
 #include "Utils/FanyUtils.h"
 #include "../Utils/PerfTimer.h"
+#include "MetasequoiaIMEInternal.h"
 
 #pragma comment(lib, "Shell32.lib")
 #pragma comment(lib, "Ole32.lib")
 
 namespace
 {
-constexpr UINT REFRESH_LANG_BAR_THEME_DELAY_MS = 150;
-constexpr UINT CONNECT_NAMEDPIPE_RETRY_INTERVAL_MS = 50;
-constexpr UINT CONNECT_NAMEDPIPE_MAX_RETRY_INTERVAL_MS = 2000;
 constexpr UINT IPC_FAILURES_BEFORE_SERVER_LAUNCH = 6;
 constexpr UINT SERVER_LAUNCH_RECONNECT_DELAY_MS = 500;
 constexpr wchar_t SERVER_MUTEX_NAME[] = L"Local\\MetasequoiaImeServer_SingleInstance";
@@ -120,8 +119,9 @@ DWORD WINAPI ServerLaunchThreadProc(LPVOID parameter)
     serverLaunchInFlight.store(false, std::memory_order_release);
     // The reference taken in RequestServerLaunch keeps the TIP mapped even if
     // the host deactivates it while the shell is still resolving the Server.
+    // FreeLibraryAndExitThread is __declspec(noreturn); a trailing `return 0;`
+    // here is dead code (C4702), not a missing-return guard.
     FreeLibraryAndExitThread(static_cast<HMODULE>(parameter), 0);
-    return 0;
 }
 
 // Starting the uiAccess Server goes through the shell, which can block for
@@ -161,6 +161,10 @@ bool RequestServerLaunch()
     return true;
 }
 
+} // namespace
+
+namespace metasequoia_ime_detail
+{
 UINT NextWindowMessageToken()
 {
     UINT token = 0;
@@ -170,168 +174,9 @@ UINT NextWindowMessageToken()
     } while (token == 0);
     return token;
 }
+} // namespace metasequoia_ime_detail
 
-void SendCurrentImeStatusSnapshot(CMetasequoiaIME *pIME, bool assertsFocusOwnership = false)
-{
-    if (!Global::g_connected || !pIME || !pIME->GetCompositionProcessorEngine() || !pIME->_GetThreadMgr())
-    {
-        // Distinct from the drop inside the pipe layer: the compartments are
-        // never even read here, so no value was available to resend later.
-        return;
-    }
-
-    if (assertsFocusOwnership)
-    {
-        // The claim makes the Server re-route to this client, so it must be
-        // backed by the one authority that cannot be held by two threads at
-        // once. Document focus alone is not enough: an app may call SetFocus
-        // on a background thread manager.
-        BOOL hasThreadFocus = FALSE;
-        if (FAILED(pIME->_GetThreadMgr()->IsThreadFocus(&hasThreadFocus)) || !hasThreadFocus)
-        {
-            return;
-        }
-    }
-
-    CCompositionProcessorEngine *engine = pIME->GetCompositionProcessorEngine();
-    SendIMEStatusSnapshotToUIProcessViaNamedPipe(
-        engine->GetIMEMode(pIME->_GetThreadMgr(), pIME->_GetClientId()),
-        engine->GetDoubleSingleByteMode(pIME->_GetThreadMgr(), pIME->_GetClientId()),
-        engine->GetPunctuationMode(pIME->_GetThreadMgr(), pIME->_GetClientId()), assertsFocusOwnership);
-}
-
-class CPunctuationCommitEditSession : public CEditSessionBase
-{
-  public:
-    CPunctuationCommitEditSession(CMetasequoiaIME *pTextService, ITfContext *pContext, UINT code, WCHAR wch,
-                                  uint64_t requestId, LARGE_INTEGER requestStartQpc, std::wstring prefetchedText,
-                                  uint64_t focusToken, uint64_t compositionEpoch, uint64_t deferredReplayToken)
-        : CEditSessionBase(pTextService, pContext), _code(code), _wch(wch), _requestId(requestId),
-          _requestStartQpc(requestStartQpc), _prefetchedText(std::move(prefetchedText)), _focusToken(focusToken),
-          _compositionEpoch(compositionEpoch), _deferredReplayToken(deferredReplayToken)
-    {
-        if (_requestStartQpc.QuadPart == 0)
-        {
-            QueryPerformanceCounter(&_requestStartQpc);
-        }
-    }
-
-    STDMETHODIMP DoEditSession(TfEditCookie ec) override
-    {
-        struct Completion
-        {
-            CMetasequoiaIME *textService;
-            uint64_t token;
-            bool applied = false;
-            ~Completion()
-            {
-                if (textService && token != 0)
-                {
-                    if (applied)
-                    {
-                        textService->_CompleteDeferredKeyReplay(token);
-                    }
-                    else
-                    {
-                        textService->_RetryDeferredKeyReplay(token);
-                    }
-                }
-            }
-        } completion{_pTextService, _deferredReplayToken, false};
-
-        if (!_pTextService->_IsFocusSessionCurrent(_focusToken, _pContext) ||
-            !_pTextService->_IsCompositionEpochCurrent(_compositionEpoch))
-        {
-            return S_FALSE;
-        }
-        PerfTimer timer;
-        HRESULT hr =
-            _pTextService->_HandleCompositionPunctuation(ec, _pContext, _code, _wch, _requestId, _prefetchedText);
-        completion.applied = hr == S_OK;
-        LARGE_INTEGER freq = {};
-        LARGE_INTEGER nowQpc = {};
-        QueryPerformanceFrequency(&freq);
-        QueryPerformanceCounter(&nowQpc);
-        const double queueElapsedMs = static_cast<double>(nowQpc.QuadPart - _requestStartQpc.QuadPart) * 1000.0 /
-                                      static_cast<double>(freq.QuadPart);
-        return hr;
-    }
-
-  private:
-    UINT _code;
-    WCHAR _wch;
-    uint64_t _requestId;
-    LARGE_INTEGER _requestStartQpc;
-    std::wstring _prefetchedText;
-    uint64_t _focusToken;
-    uint64_t _compositionEpoch;
-    uint64_t _deferredReplayToken;
-};
-
-class CDeferredApplicationTextEditSession : public CEditSessionBase
-{
-  public:
-    CDeferredApplicationTextEditSession(CMetasequoiaIME *pTextService, ITfContext *pContext, WCHAR wch,
-                                        uint64_t focusToken, uint64_t focusGeneration, uint64_t replayToken)
-        : CEditSessionBase(pTextService, pContext), _wch(wch), _focusToken(focusToken),
-          _focusGeneration(focusGeneration), _replayToken(replayToken)
-    {
-    }
-
-    STDMETHODIMP DoEditSession(TfEditCookie ec) override
-    {
-        const bool replayCurrent =
-            _pTextService->_IsDeferredKeyReplayCurrent(_replayToken, _focusGeneration, _pContext);
-        const bool fallbackActive = _pTextService->_IsServerUnavailableFallbackActive();
-        const bool focusCurrent = _pTextService->_IsFocusSessionCurrent(_focusToken, _pContext);
-        if (!replayCurrent || (!fallbackActive && !focusCurrent))
-        {
-            _pTextService->_RetryDeferredKeyReplay(_replayToken);
-            return S_FALSE;
-        }
-
-        TF_SELECTION selection = {};
-        ULONG fetched = 0;
-        bool textApplied = false;
-        HRESULT hr = _pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
-        if (SUCCEEDED(hr) && fetched == 1 && selection.range)
-        {
-            hr = selection.range->SetText(ec, 0, &_wch, 1);
-            if (SUCCEEDED(hr))
-            {
-                // SetText is the irreversible operation.  A subsequent
-                // selection-placement failure must not retry the character,
-                // otherwise the application receives it twice.
-                textApplied = true;
-                selection.range->Collapse(ec, TF_ANCHOR_END);
-                hr = _pContext->SetSelection(ec, 1, &selection);
-            }
-            selection.range->Release();
-        }
-        else if (SUCCEEDED(hr))
-        {
-            hr = E_FAIL;
-        }
-
-        if (textApplied)
-        {
-            _pTextService->_CompleteDeferredKeyReplay(_replayToken);
-        }
-        else
-        {
-            _pTextService->_RetryDeferredKeyReplay(_replayToken);
-        }
-        return hr;
-    }
-
-  private:
-    WCHAR _wch;
-    uint64_t _focusToken;
-    uint64_t _focusGeneration;
-    uint64_t _replayToken;
-};
-
-} // namespace
+using namespace metasequoia_ime_detail;
 
 //+---------------------------------------------------------------------------
 //
@@ -406,6 +251,10 @@ CMetasequoiaIME::CMetasequoiaIME()
     _msgWndHandle = nullptr;
     _themeRegKey = nullptr;
     _themeRegEvent = nullptr;
+    _dwmRegKey = nullptr;
+    _dwmRegEvent = nullptr;
+    _accentRegKey = nullptr;
+    _accentRegEvent = nullptr;
     _pThemeWatcherThread = nullptr;
     _stopThemeWatcher = false;
 
@@ -419,6 +268,8 @@ CMetasequoiaIME::CMetasequoiaIME()
     _hToTsfWorkerThreadPipe.store(nullptr);
     _workerPipeGeneration.store(0);
     _ipcStopEvent = nullptr;
+    _workerAckEvent = nullptr;
+    _workerPipePublishedEvent = nullptr;
     _shouldStopIpcThread = false;
     _ipcReconnectDelayMs = CONNECT_NAMEDPIPE_RETRY_INTERVAL_MS;
     _ipcConsecutiveFailures = 0;
@@ -435,10 +286,14 @@ CMetasequoiaIME::CMetasequoiaIME()
     _localSessionResetToken.store(0);
     _localResetEditSessionQueued = false;
     _queuedLocalResetToken = 0;
+    _localResyncResetToken = 0;
     _focusResetPending = false;
     _activationRequired = false;
     _focusLostToWindowsTextInputHost = false;
     _focusLossDeferPending = false;
+    _focusAnnouncementWindow = nullptr;
+    _focusAnnouncementEditable = false;
+    _threadFocusLostForAnnouncement = false;
     _hasPendingServerCandidate = false;
     _pendingServerCandidateMsgType = Global::DataFromServerMsgType::OutofRange;
     _hasDeferredKeyInFlight = false;
@@ -446,16 +301,21 @@ CMetasequoiaIME::CMetasequoiaIME()
     _nextDeferredKeyReplayToken = 0;
     _deferredKeyProjectionValid = false;
     _deferredProjectedImeOpen = false;
+    _deferredProjectedJapaneseMode = false;
     _deferredProjectedPunctuationOpen = false;
     _deferredProjectedDoubleSingleByteOpen = false;
     _deferredProjectedInputLength = 0;
     _deferredProjectedRawInput.clear();
     _deferredProjectedCaret = 0;
     _deferredProjectedCandidateActive = false;
-    _deferredProjectedUnicodeMode = false;
     _deferredKeyFocusGeneration = 1;
     _deferredKeyDrainPosted = false;
     _serverUnavailableFallbackActive = false;
+    _backspaceHoldArmed = false;
+    _passthroughStatsVirtualKey = 0;
+    _passthroughStatsMessageTime = 0;
+    _capsLockTestKeyDownMessageTime = 0;
+    _capsLockTestKeyDownPending = false;
     _shiftHotkeyArmed = false;
     _ctrlHotkeyArmed = false;
     _modifierHotkeyExpire = {};
@@ -490,7 +350,6 @@ CMetasequoiaIME::~CMetasequoiaIME()
         _pCandidateListUIPresenter = nullptr;
     }
     _DrainPendingCandidatePresenterCleanup();
-    DllRelease();
 
     /* 处理线程的清理 */
     if (_pIpcThread)
@@ -517,436 +376,10 @@ CMetasequoiaIME::~CMetasequoiaIME()
         CloseHandle(_ipcStopEvent);
         _ipcStopEvent = nullptr;
     }
-}
-
-HRESULT CMetasequoiaIME::_RequestDeferredApplicationTextEditSession(_In_ ITfContext *pContext, WCHAR wch,
-                                                                    uint64_t expectedFocusToken,
-                                                                    uint64_t expectedFocusGeneration,
-                                                                    uint64_t deferredReplayToken)
-{
-    if (pContext == nullptr || wch == L'\0' || deferredReplayToken == 0)
-    {
-        _CompleteDeferredKeyReplay(deferredReplayToken);
-        return E_INVALIDARG;
-    }
-
-    CDeferredApplicationTextEditSession *editSession = new (std::nothrow) CDeferredApplicationTextEditSession(
-        this, pContext, wch, expectedFocusToken, expectedFocusGeneration, deferredReplayToken);
-    if (editSession == nullptr)
-    {
-        _RetryDeferredKeyReplay(deferredReplayToken);
-        return E_OUTOFMEMORY;
-    }
-
-    HRESULT editSessionHr = E_FAIL;
-    const HRESULT requestHr =
-        pContext->RequestEditSession(_tfClientId, editSession, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &editSessionHr);
-    editSession->Release();
-    if (FAILED(requestHr) || FAILED(editSessionHr))
-    {
-        _RetryDeferredKeyReplay(deferredReplayToken);
-    }
-    return FAILED(requestHr) ? requestHr : editSessionHr;
-}
-
-HRESULT CMetasequoiaIME::_RequestDirectPunctuationEditSession(_In_ ITfContext *pContext, UINT code, WCHAR wch,
-                                                              uint64_t requestId, std::wstring prefetchedText,
-                                                              uint64_t expectedFocusToken,
-                                                              uint64_t expectedCompositionEpoch,
-                                                              uint64_t deferredReplayToken)
-{
-    if (pContext == nullptr)
-    {
-        return E_INVALIDARG;
-    }
-
-    LARGE_INTEGER requestStartQpc = {};
-    QueryPerformanceCounter(&requestStartQpc);
-
-    CPunctuationCommitEditSession *pEditSession = new (std::nothrow) CPunctuationCommitEditSession(
-        this, pContext, code, wch, requestId, requestStartQpc, std::move(prefetchedText),
-        expectedFocusToken != 0 ? expectedFocusToken : _CaptureFocusSessionToken(),
-        expectedCompositionEpoch != 0 ? expectedCompositionEpoch : _CaptureCompositionEpoch(), deferredReplayToken);
-    if (pEditSession == nullptr)
-    {
-        _RetryDeferredKeyReplay(deferredReplayToken);
-        return E_OUTOFMEMORY;
-    }
-
-    HRESULT editSessionHr = E_FAIL;
-    PerfTimer requestTimer;
-    HRESULT requestHr =
-        pContext->RequestEditSession(_tfClientId, pEditSession, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &editSessionHr);
-    pEditSession->Release();
-    if (FAILED(requestHr) || FAILED(editSessionHr))
-    {
-        _RetryDeferredKeyReplay(deferredReplayToken);
-    }
-    return FAILED(requestHr) ? requestHr : editSessionHr;
-}
-
-void CMetasequoiaIME::_QueuePendingServerCandidate(UINT msgType, _In_z_ const WCHAR *pCandidateString)
-{
-    std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-    _hasPendingServerCandidate = true;
-    _pendingServerCandidateMsgType = msgType;
-    _pendingServerCandidateString = pCandidateString ? pCandidateString : L"";
-}
-
-bool CMetasequoiaIME::_TakePendingServerCandidate(_Out_ UINT *pMsgType, _Out_ std::wstring *pCandidateString)
-{
-    if (pMsgType == nullptr || pCandidateString == nullptr)
-    {
-        return false;
-    }
-
-    std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-    if (!_hasPendingServerCandidate)
-    {
-        return false;
-    }
-
-    *pMsgType = _pendingServerCandidateMsgType;
-    pCandidateString->swap(_pendingServerCandidateString);
-    _hasPendingServerCandidate = false;
-    _pendingServerCandidateMsgType = Global::DataFromServerMsgType::OutofRange;
-    return true;
-}
-
-bool CMetasequoiaIME::_PostAsyncKeyRequest(UINT message, UINT code, WCHAR wch, uint64_t requestId,
-                                           std::wstring prefetchedText, uint64_t expectedFocusToken,
-                                           uint64_t expectedCompositionEpoch, uint64_t deferredReplayToken)
-{
-    switch (message)
-    {
-    case WM_AsyncServerCandidateKey:
-    case WM_AsyncFinalizeCandidate:
-    case WM_AsyncPunctuationCommit:
-    case WM_AsyncNumberCandidateCommit:
-        break;
-    default:
-        _RetryDeferredKeyReplay(deferredReplayToken);
-        return false;
-    }
-
-    constexpr size_t maxPendingAsyncKeys = 64;
-    const uint64_t focusToken = expectedFocusToken != 0 ? expectedFocusToken : _CaptureFocusSessionToken();
-    const uint64_t compositionEpoch =
-        expectedCompositionEpoch != 0 ? expectedCompositionEpoch : _CaptureCompositionEpoch();
-    const HWND ownerWindow = _msgWndHandle;
-    if (focusToken == 0 || !ownerWindow || !IsWindow(ownerWindow))
-    {
-        if (deferredReplayToken != 0)
-        {
-            _RetryDeferredKeyReplay(deferredReplayToken);
-        }
-        else
-        {
-            MarkNamedpipeSessionDirtyForOwner(this);
-        }
-        return false;
-    }
-
-    UINT token = 0;
-    {
-        std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-        if (_pendingAsyncKeyMessages.size() < maxPendingAsyncKeys)
-        {
-            do
-            {
-                token = NextWindowMessageToken();
-            } while (token == 0 || _pendingAsyncKeyMessages.count(token) != 0);
-            _pendingAsyncKeyMessages.emplace(token, AsyncKeyRequest{message, code, wch, requestId, focusToken,
-                                                                    compositionEpoch, deferredReplayToken,
-                                                                    std::move(prefetchedText)});
-        }
-    }
-    if (token == 0)
-    {
-        if (deferredReplayToken != 0)
-        {
-            _RetryDeferredKeyReplay(deferredReplayToken);
-        }
-        else
-        {
-            MarkNamedpipeSessionDirtyForOwner(this);
-        }
-        return false;
-    }
-    if (!PostMessage(ownerWindow, message, static_cast<WPARAM>(token), 0))
-    {
-        {
-            std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-            _pendingAsyncKeyMessages.erase(token);
-        }
-        if (deferredReplayToken != 0)
-        {
-            _RetryDeferredKeyReplay(deferredReplayToken);
-        }
-        else
-        {
-            MarkNamedpipeSessionDirtyForOwner(this);
-        }
-        return false;
-    }
-    return true;
-}
-
-bool CMetasequoiaIME::_PostServerCandidateCommit(_In_z_ const WCHAR *candidateText)
-{
-    return _PostServerTextDelivery(WM_CommitCandidate, candidateText);
-}
-
-bool CMetasequoiaIME::_PostServerInsertText(_In_z_ const WCHAR *text)
-{
-    return _PostServerTextDelivery(WM_InsertText, text);
-}
-
-void CMetasequoiaIME::_ResetVoiceCompositionAssemble()
-{
-    _voiceCompositionAssemble.clear();
-    _voiceCompositionAssembleMsg = 0;
-    _voiceCompositionAssembleGeneration = 0;
-    _voiceCompositionAssembleActive = false;
-}
-
-void CMetasequoiaIME::_AssembleVoiceCompositionFrame(const FanyImeNamedpipeDataToTsfWorkerThread &buf)
-{
-    const FanyImeVoiceCompositionPipe::Frame frame = FanyImeVoiceCompositionPipe::ParseFrame(buf.data);
-    if (!frame.valid)
-    {
-        _ResetVoiceCompositionAssemble();
-        return;
-    }
-
-    if (frame.first)
-    {
-        _voiceCompositionAssemble.clear();
-        _voiceCompositionAssembleMsg = buf.msg_type;
-        _voiceCompositionAssembleGeneration = frame.generation;
-        _voiceCompositionAssembleActive = true;
-    }
-    else if (!_voiceCompositionAssembleActive || frame.generation != _voiceCompositionAssembleGeneration ||
-             buf.msg_type != _voiceCompositionAssembleMsg)
-    {
-        _ResetVoiceCompositionAssemble();
-        return;
-    }
-
-    if (_voiceCompositionAssemble.size() + frame.chunk.size() > FanyImeVoiceCompositionPipe::kMaxSnapshotChars)
-    {
-        _ResetVoiceCompositionAssemble();
-        return;
-    }
-    _voiceCompositionAssemble.append(frame.chunk);
-
-    if (!frame.last)
-    {
-        return;
-    }
-
-    const UINT windowMessage = buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CommitVoiceComposition
-                                   ? WM_CommitVoiceComposition
-                                   : WM_UpdateVoiceComposition;
-    const std::wstring snapshot = std::move(_voiceCompositionAssemble);
-    _ResetVoiceCompositionAssemble();
-    if (_workerCommitReady.load(std::memory_order_acquire))
-    {
-        _PostServerTextDelivery(windowMessage, snapshot.c_str());
-    }
-}
-
-void CMetasequoiaIME::_DispatchUnsolicitedVoiceText(WPARAM wParam, KEYSTROKE_FUNCTION function)
-{
-    WorkerCandidateCommit request;
-    if (!_TakeServerCandidateCommit(static_cast<UINT>(wParam), request))
-    {
-        return;
-    }
-    if (!_IsFocusSessionCurrent(request.focusToken) || !_IsCompositionEpochCurrent(request.compositionEpoch))
-    {
-        return;
-    }
-    ITfDocumentMgr *pDocMgrFocus = nullptr;
-    ITfContext *pContext = nullptr;
-    if (SUCCEEDED(_GetThreadMgr()->GetFocus(&pDocMgrFocus)) && pDocMgrFocus)
-    {
-        if (SUCCEEDED(pDocMgrFocus->GetTop(&pContext)) && pContext)
-        {
-            _KEYSTROKE_STATE KeystrokeState;
-            KeystrokeState.Category = CATEGORY_COMPOSING;
-            KeystrokeState.Function = function;
-            _InvokeKeyHandler(pContext, 0, 0, 0, KeystrokeState, FANY_IME_UNSOLICITED_REQUEST_ID,
-                              std::move(request.text), 0, request.compositionEpoch, request.focusToken);
-            pContext->Release();
-        }
-        pDocMgrFocus->Release();
-    }
-}
-
-bool CMetasequoiaIME::_PostServerTextDelivery(UINT windowMessage, _In_z_ const WCHAR *text)
-{
-    constexpr size_t maxPendingServerCommits = 64;
-    if (!_workerCommitReady.load(std::memory_order_acquire) ||
-        _localSessionResetPending.load(std::memory_order_acquire) ||
-        _acknowledgedWorkerFocusToken.load(std::memory_order_acquire) == 0)
-    {
-        return false;
-    }
-    const HWND ownerWindow = _msgWndHandle;
-    if (!ownerWindow || !IsWindow(ownerWindow))
-    {
-        return false;
-    }
-
-    UINT token = 0;
-    const uint64_t focusToken = _expectedWorkerFocusToken.load(std::memory_order_acquire);
-    const uint64_t compositionEpoch = _CaptureCompositionEpoch();
-    {
-        std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-        if (!_workerCommitReady.load(std::memory_order_relaxed) ||
-            _localSessionResetPending.load(std::memory_order_relaxed) || focusToken == 0 ||
-            _expectedWorkerFocusToken.load(std::memory_order_relaxed) != focusToken ||
-            _acknowledgedWorkerFocusToken.load(std::memory_order_relaxed) != focusToken ||
-            _pendingServerCommitMessages.size() >= maxPendingServerCommits)
-        {
-            return false;
-        }
-        do
-        {
-            token = NextWindowMessageToken();
-        } while (token == 0 || _pendingServerCommitMessages.count(token) != 0);
-        _pendingServerCommitMessages.emplace(token,
-                                             WorkerCandidateCommit{text ? text : L"", focusToken, compositionEpoch});
-    }
-
-    if (!PostMessage(ownerWindow, windowMessage, static_cast<WPARAM>(token), 0))
-    {
-        std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-        _pendingServerCommitMessages.erase(token);
-        PostMessage(ownerWindow, WM_IpcSessionDirty, 0, 0);
-        return false;
-    }
-    return true;
-}
-
-bool CMetasequoiaIME::_TakeServerCandidateCommit(UINT token, _Out_ WorkerCandidateCommit &request)
-{
-    std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-    const auto entry = _pendingServerCommitMessages.find(token);
-    if (entry == _pendingServerCommitMessages.end())
-    {
-        return false;
-    }
-    request = std::move(entry->second);
-    _pendingServerCommitMessages.erase(entry);
-    return true;
-}
-
-bool CMetasequoiaIME::_PostWorkerCompartmentSwitch(UINT messageType, uint64_t focusToken)
-{
-    constexpr size_t maxPendingSwitches = 64;
-    if (messageType < Global::DataToTsfWorkerThreadMsgType::SwitchToEnglish ||
-        messageType > Global::DataToTsfWorkerThreadMsgType::SwitchToHalfwidth || focusToken == 0 ||
-        !_workerCommitReady.load(std::memory_order_acquire) ||
-        _localSessionResetPending.load(std::memory_order_acquire) ||
-        _expectedWorkerFocusToken.load(std::memory_order_acquire) != focusToken ||
-        _acknowledgedWorkerFocusToken.load(std::memory_order_acquire) != focusToken)
-    {
-        return false;
-    }
-
-    const HWND ownerWindow = _msgWndHandle;
-    if (!ownerWindow || !IsWindow(ownerWindow))
-    {
-        return false;
-    }
-
-    UINT token = 0;
-    {
-        std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-        if (!_workerCommitReady.load(std::memory_order_relaxed) ||
-            _localSessionResetPending.load(std::memory_order_relaxed) ||
-            _expectedWorkerFocusToken.load(std::memory_order_relaxed) != focusToken ||
-            _acknowledgedWorkerFocusToken.load(std::memory_order_relaxed) != focusToken ||
-            _pendingWorkerSwitchMessages.size() >= maxPendingSwitches)
-        {
-            return false;
-        }
-        do
-        {
-            token = NextWindowMessageToken();
-        } while (token == 0 || _pendingWorkerSwitchMessages.count(token) != 0);
-        _pendingWorkerSwitchMessages.emplace(
-            token, WorkerCompartmentSwitch{messageType, focusToken, _CaptureCompositionEpoch()});
-    }
-
-    if (!PostMessage(ownerWindow, WM_CheckGlobalCompartment, static_cast<WPARAM>(token), 0))
-    {
-        std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-        _pendingWorkerSwitchMessages.erase(token);
-        return false;
-    }
-    return true;
-}
-
-bool CMetasequoiaIME::_TakeWorkerCompartmentSwitch(UINT token, _Out_ WorkerCompartmentSwitch &request)
-{
-    std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-    const auto entry = _pendingWorkerSwitchMessages.find(token);
-    if (entry == _pendingWorkerSwitchMessages.end())
-    {
-        return false;
-    }
-    request = entry->second;
-    _pendingWorkerSwitchMessages.erase(entry);
-    return true;
-}
-
-bool CMetasequoiaIME::_TakeAsyncKeyRequest(UINT message, UINT token, _Out_ AsyncKeyRequest &request)
-{
-    std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-    const auto entry = _pendingAsyncKeyMessages.find(token);
-    if (entry == _pendingAsyncKeyMessages.end() || entry->second.message != message)
-    {
-        return false;
-    }
-    request = std::move(entry->second);
-    _pendingAsyncKeyMessages.erase(entry);
-    return true;
-}
-
-void CMetasequoiaIME::_ClearAsyncKeyRequests()
-{
-    std::vector<uint64_t> deferredReplayTokens;
-    {
-        std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-        for (const auto &entry : _pendingAsyncKeyMessages)
-        {
-            if (entry.second.deferredReplayToken != 0)
-            {
-                deferredReplayTokens.push_back(entry.second.deferredReplayToken);
-            }
-        }
-        _pendingAsyncKeyMessages.clear();
-    }
-    for (uint64_t replayToken : deferredReplayTokens)
-    {
-        _RetryDeferredKeyReplay(replayToken);
-    }
-}
-
-void CMetasequoiaIME::_ClearPendingIpcRequests()
-{
-    _ClearAsyncKeyRequests();
-    ResetNamedpipeReplyState();
-
-    std::lock_guard<std::mutex> lock(_pendingCommitCandidateMutex);
-    _pendingServerCommitMessages.clear();
-    _pendingWorkerSwitchMessages.clear();
-    _pendingServerCandidateString.clear();
-    _hasPendingServerCandidate = false;
-    _pendingServerCandidateMsgType = Global::DataFromServerMsgType::OutofRange;
+    // The owner-aware unbind above already cleared the TLS copies.
+    _CloseIpcWakeEvents();
+    // Last: once the count drops, another thread may unload this DLL while code above is still running.
+    DllRelease();
 }
 
 uint64_t CMetasequoiaIME::_CaptureFocusSessionToken() const
@@ -1031,6 +464,7 @@ void CMetasequoiaIME::_CompleteLocalSessionReset(UINT resetToken)
     if (currentToken == resetToken && !_IsComposing() && _pCandidateListUIPresenter == nullptr)
     {
         _localSessionResetPending.store(false, std::memory_order_release);
+        _OnLocalSessionResetReleased(resetToken);
     }
     else if (currentToken == resetToken && _localSessionResetPending.load(std::memory_order_acquire))
     {
@@ -1058,7 +492,12 @@ void CMetasequoiaIME::_RequestLocalSessionReset(_In_opt_ ITfContext *preferredCo
     {
         return;
     }
-    _workerCommitReady.store(false, std::memory_order_release);
+    if (resetToken != _localResyncResetToken)
+    {
+        // A resync keeps the focus token, so its worker acknowledgement stays
+        // valid; the pending gate alone already fences worker deliveries.
+        _workerCommitReady.store(false, std::memory_order_release);
+    }
     _ClearPendingIpcRequests();
 
     if (_localResetEditSessionQueued)
@@ -1072,6 +511,7 @@ void CMetasequoiaIME::_RequestLocalSessionReset(_In_opt_ ITfContext *preferredCo
         if (_localSessionResetToken.load(std::memory_order_acquire) == resetToken)
         {
             _localSessionResetPending.store(false, std::memory_order_release);
+            _OnLocalSessionResetReleased(resetToken);
         }
         if (Global::g_connected && _msgWndHandle && IsWindow(_msgWndHandle))
         {
@@ -1134,12 +574,58 @@ void CMetasequoiaIME::_RequestLocalSessionReset(_In_opt_ ITfContext *preferredCo
     if (_localSessionResetToken.load(std::memory_order_acquire) == resetToken)
     {
         _localSessionResetPending.store(false, std::memory_order_release);
+        _OnLocalSessionResetReleased(resetToken);
     }
     if (Global::g_connected && _msgWndHandle && IsWindow(_msgWndHandle))
     {
         PostMessage(_msgWndHandle, WM_IpcReconnect, 0, 0);
         _ScheduleDeferredKeyDownDrain();
     }
+}
+
+bool CMetasequoiaIME::_RequestLocalResync()
+{
+    if (!IsNamedpipeFocusStateOwner(this) || !_msgWndHandle || !IsWindow(_msgWndHandle))
+    {
+        return false;
+    }
+    if (_localSessionResetPending.load(std::memory_order_acquire))
+    {
+        // The pending reset already cancels this composition before the next
+        // key is drained, and either rotates the focus token or resyncs.
+        return true;
+    }
+    const UINT resetToken = BeginNamedpipeLocalSessionReset();
+    if (resetToken == 0)
+    {
+        return false;
+    }
+    _localResyncResetToken = resetToken;
+    if (!PostMessage(_msgWndHandle, WM_IpcSessionDirty, static_cast<WPARAM>(resetToken), 0))
+    {
+        // Always called on the owner thread: run the reset now instead of
+        // leaving the gate closed with nothing to reopen it.
+        _RequestLocalSessionReset(nullptr, resetToken);
+    }
+    return true;
+}
+
+void CMetasequoiaIME::_OnLocalSessionResetReleased(UINT resetToken)
+{
+    if (resetToken != 0 && resetToken == _localResyncResetToken)
+    {
+        _localResyncResetToken = 0;
+        // The local cancel could not tell the Server: the reset gate holds back
+        // every ordinary packet. The focus token was kept, so clear the Server
+        // composition on that same token, ahead of any key drained after this.
+        // A transport reset that superseded the resync already rotated the
+        // token; its activation clears the Server instead.
+        if (Global::g_connected && _IsFocusSessionCurrent(_CaptureFocusSessionToken()))
+        {
+            SendHideCandidateWndEventToUIProcess();
+        }
+    }
+    _ReleaseIdleDeferredProjection();
 }
 
 void CMetasequoiaIME::_ScheduleCandidatePresenterCleanup(_In_ CCandidateListUIPresenter *pPresenter)
@@ -1292,7 +778,15 @@ STDAPI CMetasequoiaIME::ActivateEx(ITfThreadMgr *pThreadMgr, TfClientId tfClient
 
     _tfClientId = tfClientId;
     _dwActivateFlags = dwFlags;
-    Global::HostUiLessMode = _IsUiLessMode() ? true : false;
+    Global::current_process_name = GetCurrentProcessName();
+    // With the Valve compatibility name registered the game does draw the candidates; showing ours as well would
+    // give two lists.
+    const bool valveGame = Global::IsUiLessIgnoredProcess(Global::current_process_name);
+    const bool gameCompatName = valveGame && !Global::ReadGameCompatProfileName().empty();
+    Global::IgnoreHostUiLess = valveGame && !gameCompatName;
+    // These games only say so in BeginUIElement, which runs after the first key of a composition has already gone to
+    // the Server without the UI-less flag; that key would then get the Server's HTML candidate page. Known upfront.
+    Global::HostUiLessMode = (_IsUiLessMode() && !Global::IgnoreHostUiLess) || gameCompatName;
     Global::CandidateUiLessMode = false;
     // Match Weasel's activation-time recovery: switching to this TIP is an
     // explicit user request, so revive a missing Server immediately. Merely
@@ -1308,7 +802,8 @@ STDAPI CMetasequoiaIME::ActivateEx(ITfThreadMgr *pThreadMgr, TfClientId tfClient
     _queuedLocalResetToken = 0;
     BindNamedpipeFocusState(this, &_focusResetPending, &_activationRequired, &_expectedWorkerFocusToken,
                             &_localSessionResetPending, &_localSessionResetToken, &_workerCommitReady,
-                            &_acknowledgedWorkerFocusToken, &_hToTsfWorkerThreadPipe, &_workerPipeGeneration);
+                            &_acknowledgedWorkerFocusToken, &_hToTsfWorkerThreadPipe, &_workerPipeGeneration,
+                            &_temporaryJapanesePolicy);
 
     /*
     std::wstring processName = FanyUtils::GetCurrentProcessName();
@@ -1321,8 +816,6 @@ STDAPI CMetasequoiaIME::ActivateEx(ITfThreadMgr *pThreadMgr, TfClientId tfClient
     // InitIpc();
     // TODO: 去掉共享内存，只保留命名管道
     // InitNamedpipe();
-
-    Global::current_process_name = GetCurrentProcessName();
 
     if (!_InitThreadMgrEventSink())
     {
@@ -1357,12 +850,11 @@ STDAPI CMetasequoiaIME::ActivateEx(ITfThreadMgr *pThreadMgr, TfClientId tfClient
     Global::msgWndHandle = _msgWndHandle;
     _StartThemeRegistryWatcher();
 
-    BOOL hasThreadFocus = FALSE;
-    const HRESULT threadFocusResult = _pThreadMgr->IsThreadFocus(&hasThreadFocus);
-    // Preserve the historical eager-connect behavior if a host cannot report
-    // focus. Otherwise an already-focused activation could remain offline
-    // forever because no later focus callback is guaranteed.
-    Global::g_connected = SUCCEEDED(threadFocusResult) ? hasThreadFocus != FALSE : true;
+    // An already-focused activation must connect now: no later focus callback
+    // is guaranteed. A host that cannot report TSF focus falls back to Win32
+    // foreground ownership rather than connecting unconditionally, which let
+    // every process started in the background take over the Server.
+    Global::g_connected = IsNamedpipeThreadFocused();
     if (Global::g_connected)
     {
         RequireNamedpipeFocusActivation();
@@ -1374,6 +866,10 @@ STDAPI CMetasequoiaIME::ActivateEx(ITfThreadMgr *pThreadMgr, TfClientId tfClient
     {
         goto ExitError;
     }
+    // Optional: if either fails the waits fall back to the original polling.
+    _workerAckEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    _workerPipePublishedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    BindNamedpipeWakeEvents(this, _workerAckEvent, _workerPipePublishedEvent);
     _shouldStopIpcThread.store(false);
     _pIpcThread = new std::thread(IpcWorkerThread, this);
 
@@ -1465,6 +961,7 @@ STDAPI CMetasequoiaIME::Deactivate()
     _localSessionResetPending.store(false, std::memory_order_release);
     _localResetEditSessionQueued = false;
     _queuedLocalResetToken = 0;
+    _localResyncResetToken = 0;
     _ClearDeferredKeyDowns();
     MarkNamedpipeFocusLost();
     FlushNamedpipeImeDeactivation(deactivatedFocusToken);
@@ -1505,6 +1002,11 @@ STDAPI CMetasequoiaIME::Deactivate()
         CloseHandle(_ipcStopEvent);
         _ipcStopEvent = nullptr;
     }
+    // _EndComposition below can still reach the focus-activation wait on this
+    // thread; unbind first so it falls back to polling instead of waiting on a
+    // closed (or recycled) handle.
+    BindNamedpipeWakeEvents(this, nullptr, nullptr);
+    _CloseIpcWakeEvents();
     // Stop callbacks from the previously focused top context before tearing
     // down the engine and thread manager. Context stack changes can otherwise
     // re-enter a half-deactivated service.
@@ -1574,6 +1076,11 @@ STDAPI CMetasequoiaIME::Deactivate()
         _pDocMgrLastFocused->Release();
         _pDocMgrLastFocused = nullptr;
     }
+    if (_pFocusFieldDocMgr)
+    {
+        _pFocusFieldDocMgr->Release();
+        _pFocusFieldDocMgr = nullptr;
+    }
 
     /* 清理消息窗口 */
     _StopThemeRegistryWatcher();
@@ -1584,6 +1091,12 @@ STDAPI CMetasequoiaIME::Deactivate()
         KillTimer(_msgWndHandle, TIMER_REFRESH_LANG_BAR_THEME);
         KillTimer(_msgWndHandle, TIMER_DEFERRED_FOCUS_LOSS);
         KillTimer(_msgWndHandle, TIMER_FOCUS_STATUS_RESEND);
+        KillTimer(_msgWndHandle, TIMER_FOCUS_CARET_STATE);
+        KillTimer(_msgWndHandle, TIMER_COMMIT_REPLY_POLL);
+        // 不同于上面几个：成对标点的重试定时器还带着 _pairedCaretRetryTimerActive
+        // 这一份状态，只 KillTimer 会让标志停在 true，消息窗口重建后就再也装不上
+        // 定时器了，所以走完整的取消路径。
+        _CancelPairedPunctuationCaretMove();
         DestroyWindow(_msgWndHandle);
         if (Global::msgWndHandle == _msgWndHandle)
         {
@@ -1601,492 +1114,18 @@ STDAPI CMetasequoiaIME::Deactivate()
     return S_OK;
 }
 
-//+---------------------------------------------------------------------------
-//
-// IpcWorkerThread
-// 从 Server 端接收消息
-//
-//----------------------------------------------------------------------------
-void CMetasequoiaIME::IpcWorkerThread(CMetasequoiaIME *pIME)
+void CMetasequoiaIME::_CloseIpcWakeEvents()
 {
-    const auto notifyDisconnected = [pIME](HANDLE disconnectedPipe, UINT disconnectedGeneration) {
-        if (disconnectedGeneration == 0 ||
-            pIME->_workerPipeGeneration.load(std::memory_order_acquire) != disconnectedGeneration)
-        {
-            return;
-        }
-        // Close the first-key window immediately on the reader thread.  The UI
-        // message may be delayed, fail to post, or race a replacement handle.
-        pIME->_workerCommitReady.store(false, std::memory_order_release);
-        pIME->_acknowledgedWorkerFocusToken.store(0, std::memory_order_release);
-        pIME->_ResetVoiceCompositionAssemble();
-        HANDLE expected = disconnectedPipe;
-        if (pIME->_hToTsfWorkerThreadPipe.compare_exchange_strong(expected, nullptr))
-        {
-            const HWND ownerWindow = pIME->_msgWndHandle;
-            if (ownerWindow && IsWindow(ownerWindow))
-            {
-                PostMessage(ownerWindow, WM_IpcWorkerDisconnected, reinterpret_cast<WPARAM>(disconnectedPipe),
-                            static_cast<LPARAM>(disconnectedGeneration));
-            }
-        }
-    };
-
-    while (!pIME->_shouldStopIpcThread.load())
+    if (_workerAckEvent)
     {
-        HANDLE workerPipe = pIME->_hToTsfWorkerThreadPipe.load(std::memory_order_acquire);
-        const UINT workerGeneration = pIME->_workerPipeGeneration.load(std::memory_order_acquire);
-        if (!workerPipe || workerPipe == INVALID_HANDLE_VALUE)
-        {
-            if (pIME->_ipcStopEvent && WaitForSingleObject(pIME->_ipcStopEvent, 50) == WAIT_OBJECT_0)
-            {
-                return;
-            }
-            continue;
-        }
-
-        DWORD bytesRead = 0;
-        FanyImeNamedpipeDataToTsfWorkerThread buf = {};
-        OVERLAPPED overlapped = {};
-        overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!overlapped.hEvent)
-        {
-            notifyDisconnected(workerPipe, workerGeneration);
-            continue;
-        }
-
-        BOOL readResult = ReadFile(workerPipe, &buf, sizeof(buf), &bytesRead, &overlapped);
-        if (!readResult && GetLastError() == ERROR_IO_PENDING)
-        {
-            HANDLE waitHandles[] = {pIME->_ipcStopEvent, overlapped.hEvent};
-            const DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
-            if (waitResult == WAIT_OBJECT_0)
-            {
-                CancelIoEx(workerPipe, &overlapped);
-                GetOverlappedResult(workerPipe, &overlapped, &bytesRead, TRUE);
-                CloseHandle(overlapped.hEvent);
-                return;
-            }
-            if (waitResult == WAIT_OBJECT_0 + 1)
-            {
-                readResult = GetOverlappedResult(workerPipe, &overlapped, &bytesRead, FALSE);
-            }
-            else
-            {
-                // WAIT_FAILED and every unexpected result must drain the
-                // pending operation before this stack OVERLAPPED is destroyed.
-                CancelIoEx(workerPipe, &overlapped);
-                GetOverlappedResult(workerPipe, &overlapped, &bytesRead, TRUE);
-                readResult = FALSE;
-            }
-        }
-        CloseHandle(overlapped.hEvent);
-
-        // Transport errors tear down the pipe. Unknown future opcodes and
-        // soft-invalid config payloads are ignored so protocol additions cannot
-        // freeze every host process that loads this TIP.
-        if (!readResult || bytesRead != sizeof(buf))
-        {
-            if (pIME->_shouldStopIpcThread.load())
-            {
-                return;
-            }
-            notifyDisconnected(workerPipe, workerGeneration);
-            continue;
-        }
-        if (buf.msg_type > Global::DataToTsfWorkerThreadMsgType::MaxKnown)
-        {
-            continue;
-        }
-
-        bool validFrame = true;
-        if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CommitCurCandidate ||
-            buf.msg_type == Global::DataToTsfWorkerThreadMsgType::InsertText ||
-            buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CancelVoiceComposition)
-        {
-            bool hasTerminator = false;
-            for (const wchar_t ch : buf.data)
-            {
-                if (ch == L'\0')
-                {
-                    hasTerminator = true;
-                    break;
-                }
-            }
-            validFrame = hasTerminator;
-        }
-        if (validFrame && buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PagingCommaPeriodChanged)
-        {
-            // Accepted forms: "0", "1", "0|raw", "1|pinyin", "0|empty".
-            // Legacy clients only inspected data[0]; keep that contract.
-            bool hasTerminator = false;
-            for (const wchar_t ch : buf.data)
-            {
-                if (ch == L'\0')
-                {
-                    hasTerminator = true;
-                    break;
-                }
-            }
-            const bool pagingOk = buf.data[0] == L'0' || buf.data[0] == L'1';
-            if (!hasTerminator || !pagingOk)
-            {
-                validFrame = false;
-            }
-            else if (buf.data[1] == L'\0')
-            {
-                // Legacy "0"/"1" payload.
-            }
-            else if (buf.data[1] == L'|')
-            {
-                validFrame = GlobalSettings::isKnownTsfPreeditStyleWide(buf.data + 2);
-            }
-            else
-            {
-                validFrame = false;
-            }
-        }
-        if (validFrame &&
-            (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::SmartPunctuationChanged ||
-             buf.msg_type == Global::DataToTsfWorkerThreadMsgType::SmartPunctuationRepeatToChineseChanged ||
-             buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PairedPunctuationChanged ||
-             buf.msg_type == Global::DataToTsfWorkerThreadMsgType::MicrosoftShuangpinChanged ||
-             buf.msg_type == Global::DataToTsfWorkerThreadMsgType::InputModeChanged ||
-             buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CapsLockChanged ||
-             buf.msg_type == Global::DataToTsfWorkerThreadMsgType::TsfDiagnosticLogChanged))
-        {
-            bool hasTerminator = false;
-            for (const wchar_t ch : buf.data)
-            {
-                if (ch == L'\0')
-                {
-                    hasTerminator = true;
-                    break;
-                }
-            }
-            validFrame = hasTerminator && (buf.data[0] == L'0' || buf.data[0] == L'1') && buf.data[1] == L'\0';
-        }
-        if (validFrame && buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PunctuationLockChanged)
-        {
-            bool hasTerminator = false;
-            for (const wchar_t ch : buf.data)
-            {
-                if (ch == L'\0')
-                {
-                    hasTerminator = true;
-                    break;
-                }
-            }
-            validFrame = hasTerminator && (buf.data[0] == L'0' || buf.data[0] == L'1' || buf.data[0] == L'2') &&
-                         buf.data[1] == L'\0';
-        }
-        if (validFrame && (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::UpdateVoiceComposition ||
-                           buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CommitVoiceComposition))
-        {
-            validFrame = FanyImeVoiceCompositionPipe::ParseFrame(buf.data).valid;
-        }
-        if (validFrame && buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PipeReady)
-        {
-            // The registration ACK is normally consumed before this handle is
-            // published. Ignore a defensive duplicate only when well formed.
-            validFrame = buf.data[0] == L'\0';
-        }
-        uint64_t focusToken = 0;
-        if (validFrame && buf.msg_type == Global::DataToTsfWorkerThreadMsgType::FocusSessionReady)
-        {
-            bool hasTerminator = false;
-            for (const wchar_t ch : buf.data)
-            {
-                if (ch == L'\0')
-                {
-                    hasTerminator = true;
-                    break;
-                }
-            }
-            wchar_t *end = nullptr;
-            if (hasTerminator && buf.data[0] != L'\0')
-            {
-                focusToken = _wcstoui64(buf.data, &end, 10);
-            }
-            // Token 0 is a syntactically valid legacy/dummy activation marker,
-            // but it can never satisfy the nonzero focus barrier below. Treat
-            // it as a harmless stale frame instead of tearing down the healthy
-            // worker pipe.
-            validFrame = hasTerminator && buf.data[0] != L'\0' && end && *end == L'\0';
-        }
-
-        if (!validFrame)
-        {
-            if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::UpdateVoiceComposition ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CommitVoiceComposition ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CancelVoiceComposition)
-            {
-                pIME->_ResetVoiceCompositionAssemble();
-            }
-            // Soft config/control frames: drop without killing the worker pipe.
-            if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PagingCommaPeriodChanged ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::SmartPunctuationChanged ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::SmartPunctuationRepeatToChineseChanged ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PairedPunctuationChanged ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::MicrosoftShuangpinChanged ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::InputModeChanged ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CapsLockChanged ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::TsfDiagnosticLogChanged ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PunctuationLockChanged ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PipeReady ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::FocusSessionReady ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::UpdateVoiceComposition ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CommitVoiceComposition ||
-                buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CancelVoiceComposition)
-            {
-                continue;
-            }
-            if (pIME->_shouldStopIpcThread.load())
-            {
-                return;
-            }
-            notifyDisconnected(workerPipe, workerGeneration);
-            continue;
-        }
-
-        const bool isVoiceSnapshot = buf.msg_type == Global::DataToTsfWorkerThreadMsgType::UpdateVoiceComposition ||
-                                     buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CommitVoiceComposition;
-        if (!isVoiceSnapshot)
-        {
-            pIME->_ResetVoiceCompositionAssemble();
-        }
-
-        if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::FocusSessionReady)
-        {
-            const uint64_t expectedToken = pIME->_expectedWorkerFocusToken.load(std::memory_order_acquire);
-            if (expectedToken != 0 && focusToken == expectedToken)
-            {
-                pIME->_acknowledgedWorkerFocusToken.store(focusToken, std::memory_order_release);
-                pIME->_workerCommitReady.store(true, std::memory_order_release);
-            }
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CommitCurCandidate)
-        {
-            if (pIME->_workerCommitReady.load(std::memory_order_acquire))
-            {
-                pIME->_PostServerCandidateCommit(buf.data);
-            }
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::InsertText)
-        {
-            if (pIME->_workerCommitReady.load(std::memory_order_acquire))
-            {
-                pIME->_PostServerInsertText(buf.data);
-            }
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::UpdateVoiceComposition ||
-                 buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CommitVoiceComposition)
-        {
-            pIME->_AssembleVoiceCompositionFrame(buf);
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CancelVoiceComposition)
-        {
-            if (pIME->_workerCommitReady.load(std::memory_order_acquire))
-            {
-                pIME->_PostServerTextDelivery(WM_CancelVoiceComposition, L"");
-            }
-        }
-        else if (buf.msg_type >= Global::DataToTsfWorkerThreadMsgType::SwitchToEnglish &&
-                 buf.msg_type <= Global::DataToTsfWorkerThreadMsgType::SwitchToHalfwidth)
-        {
-            const uint64_t focusToken = pIME->_expectedWorkerFocusToken.load(std::memory_order_acquire);
-            pIME->_PostWorkerCompartmentSwitch(buf.msg_type, focusToken);
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PagingCommaPeriodChanged)
-        {
-            const bool enabled = buf.data[0] == L'1';
-            Global::PagingCommaPeriodEnabled.store(enabled, std::memory_order_relaxed);
-            if (buf.data[1] == L'|')
-            {
-                GlobalSettings::setTsfPreeditStyleFromWide(buf.data + 2);
-            }
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::SmartPunctuationChanged)
-        {
-            Global::SmartPunctuationEnabled.store(buf.data[0] == L'1', std::memory_order_relaxed);
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::SmartPunctuationRepeatToChineseChanged)
-        {
-            Global::SmartPunctuationRepeatToChineseEnabled.store(buf.data[0] == L'1', std::memory_order_relaxed);
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PairedPunctuationChanged)
-        {
-            Global::PairedPunctuationEnabled.store(buf.data[0] == L'1', std::memory_order_relaxed);
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::MicrosoftShuangpinChanged)
-        {
-            Global::MicrosoftShuangpinEnabled.store(buf.data[0] == L'1', std::memory_order_relaxed);
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::InputModeChanged)
-        {
-            Global::JapaneseInputModeEnabled.store(buf.data[0] == L'1', std::memory_order_relaxed);
-            const HWND ownerWindow = pIME->_msgWndHandle;
-            if (ownerWindow && IsWindow(ownerWindow))
-            {
-                PostMessage(ownerWindow, WM_RefreshLanguageBarTheme, 0, 0);
-            }
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::TsfDiagnosticLogChanged)
-        {
-            Global::TsfDiagnosticLogEnabled.store(buf.data[0] == L'1', std::memory_order_relaxed);
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::PunctuationLockChanged)
-        {
-            int lock = Global::PunctuationLock::Follow;
-            if (buf.data[0] == L'1')
-            {
-                lock = Global::PunctuationLock::AlwaysChinese;
-            }
-            else if (buf.data[0] == L'2')
-            {
-                lock = Global::PunctuationLock::AlwaysEnglish;
-            }
-            Global::PunctuationLockMode.store(lock, std::memory_order_relaxed);
-            const HWND ownerWindow = pIME->_msgWndHandle;
-            if (ownerWindow && IsWindow(ownerWindow))
-            {
-                PostMessage(ownerWindow, WM_ApplyPunctuationLock, 0, 0);
-            }
-        }
-        else if (buf.msg_type == Global::DataToTsfWorkerThreadMsgType::CapsLockChanged)
-        {
-            Global::CapsLockEnabled.store(buf.data[0] == L'1', std::memory_order_relaxed);
-            const HWND ownerWindow = pIME->_msgWndHandle;
-            if (ownerWindow && IsWindow(ownerWindow))
-            {
-                PostMessage(ownerWindow, WM_RefreshLanguageBarTheme, 1, 0);
-            }
-        }
+        CloseHandle(_workerAckEvent);
+        _workerAckEvent = nullptr;
     }
-}
-
-//+---------------------------------------------------------------------------
-//
-// Theme registry watcher / language bar icon refresh
-//
-//----------------------------------------------------------------------------
-
-void CMetasequoiaIME::_RefreshLanguageBarThemeIcons()
-{
-    CCompositionProcessorEngine *pEngine = GetCompositionProcessorEngine();
-    if (pEngine)
+    if (_workerPipePublishedEvent)
     {
-        pEngine->RefreshLanguageBarIcons();
+        CloseHandle(_workerPipePublishedEvent);
+        _workerPipePublishedEvent = nullptr;
     }
-}
-
-void CMetasequoiaIME::_RequestLanguageBarCapsIconRefresh()
-{
-    if (_msgWndHandle && IsWindow(_msgWndHandle))
-    {
-        PostMessage(_msgWndHandle, WM_RefreshLanguageBarTheme, 1, 0);
-    }
-}
-
-void CMetasequoiaIME::_StartThemeRegistryWatcher()
-{
-    if (_pThemeWatcherThread)
-    {
-        return;
-    }
-
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0,
-                      KEY_NOTIFY, &_themeRegKey) != ERROR_SUCCESS)
-    {
-        return;
-    }
-
-    _themeRegEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!_themeRegEvent)
-    {
-        RegCloseKey(_themeRegKey);
-        _themeRegKey = nullptr;
-        return;
-    }
-
-    if (RegNotifyChangeKeyValue(_themeRegKey, FALSE, REG_NOTIFY_CHANGE_LAST_SET, _themeRegEvent, TRUE) != ERROR_SUCCESS)
-    {
-        CloseHandle(_themeRegEvent);
-        _themeRegEvent = nullptr;
-        RegCloseKey(_themeRegKey);
-        _themeRegKey = nullptr;
-        return;
-    }
-
-    _stopThemeWatcher.store(false);
-    _pThemeWatcherThread = new (std::nothrow) std::thread([this]() {
-        while (!_stopThemeWatcher.load(std::memory_order_acquire))
-        {
-            const DWORD wait = WaitForSingleObject(_themeRegEvent, INFINITE);
-            if (_stopThemeWatcher.load(std::memory_order_acquire))
-            {
-                break;
-            }
-            if (wait != WAIT_OBJECT_0)
-            {
-                continue;
-            }
-            if (_stopThemeWatcher.load(std::memory_order_acquire))
-            {
-                break;
-            }
-
-            ResetEvent(_themeRegEvent);
-            RegNotifyChangeKeyValue(_themeRegKey, FALSE, REG_NOTIFY_CHANGE_LAST_SET, _themeRegEvent, TRUE);
-
-            const HWND ownerWindow = _msgWndHandle;
-            if (ownerWindow && IsWindow(ownerWindow))
-            {
-                PostMessage(ownerWindow, WM_RefreshLanguageBarTheme, 0, 0);
-            }
-        }
-    });
-
-    if (!_pThemeWatcherThread)
-    {
-        CloseHandle(_themeRegEvent);
-        _themeRegEvent = nullptr;
-        RegCloseKey(_themeRegKey);
-        _themeRegKey = nullptr;
-    }
-}
-
-void CMetasequoiaIME::_StopThemeRegistryWatcher()
-{
-    _stopThemeWatcher.store(true, std::memory_order_release);
-    if (_themeRegEvent)
-    {
-        SetEvent(_themeRegEvent);
-    }
-
-    if (_pThemeWatcherThread)
-    {
-        if (_pThemeWatcherThread->joinable())
-        {
-            _pThemeWatcherThread->join();
-        }
-        delete _pThemeWatcherThread;
-        _pThemeWatcherThread = nullptr;
-    }
-
-    if (_themeRegEvent)
-    {
-        CloseHandle(_themeRegEvent);
-        _themeRegEvent = nullptr;
-    }
-
-    if (_themeRegKey)
-    {
-        RegCloseKey(_themeRegKey);
-        _themeRegKey = nullptr;
-    }
-
-    _stopThemeWatcher.store(false, std::memory_order_release);
 }
 
 //+---------------------------------------------------------------------------
@@ -2141,650 +1180,6 @@ void CMetasequoiaIME::_NoteKeyEventIpcFailure()
         _ipcReconnectDelayMs = SERVER_LAUNCH_RECONNECT_DELAY_MS;
         SetTimer(_msgWndHandle, TIMER_CONNECT_ALL_NAMEDPIPE, _ipcReconnectDelayMs, nullptr);
     }
-}
-
-//+---------------------------------------------------------------------------
-//
-// CMetasequoiaIME_WindowProc
-//
-//----------------------------------------------------------------------------
-LRESULT CALLBACK CMetasequoiaIME_WindowProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
-{
-    CMetasequoiaIME *pIME = (CMetasequoiaIME *)GetWindowLongPtr(hWnd, GWLP_USERDATA);
-    if (!pIME)
-    {
-        return DefWindowProc(hWnd, message, wParam, lParam);
-    }
-
-    switch (message)
-    {
-    case WM_BareShiftRelease:
-        pIME->_HandleHookedBareShiftRelease(static_cast<UINT>(wParam));
-        return 0;
-
-    case WM_CheckGlobalCompartment: {
-        CMetasequoiaIME::WorkerCompartmentSwitch request;
-        if (!pIME->_TakeWorkerCompartmentSwitch(static_cast<UINT>(wParam), request))
-        {
-            break;
-        }
-        if (!pIME->_IsFocusSessionCurrent(request.focusToken))
-        {
-            // The Server already moved the toolbar to the value it asked for,
-            // so a rejection here leaves the two indicators disagreeing.
-            break;
-        }
-
-        if (request.messageType == Global::DataToTsfWorkerThreadMsgType::SwitchToEnglish)
-        {
-            if (pIME->_IsComposing() || pIME->_pCandidateListUIPresenter != nullptr)
-            {
-                ITfDocumentMgr *documentMgr = nullptr;
-                ITfContext *context = nullptr;
-                if (SUCCEEDED(pIME->_GetThreadMgr()->GetFocus(&documentMgr)) && documentMgr)
-                {
-                    if (SUCCEEDED(documentMgr->GetTop(&context)) && context)
-                    {
-                        _KEYSTROKE_STATE keyState = {};
-                        keyState.Category = CATEGORY_COMPOSING;
-                        keyState.Function = FUNCTION_TOGGLE_IME_MODE;
-                        if (FAILED(pIME->_InvokeKeyHandler(context, 0, L'\0', 0, keyState, FANY_IME_NO_REQUEST_ID, {},
-                                                           0, request.compositionEpoch, request.focusToken)))
-                        {
-                            MarkNamedpipeSessionDirtyForOwner(pIME);
-                        }
-                        context->Release();
-                    }
-                    documentMgr->Release();
-                }
-            }
-            pIME->GetCompositionProcessorEngine()->SetIMEMode(pIME->_GetThreadMgr(), pIME->_GetClientId(), FALSE);
-        }
-        else if (request.messageType == Global::DataToTsfWorkerThreadMsgType::SwitchToChinese)
-        {
-            pIME->GetCompositionProcessorEngine()->SetIMEMode(pIME->_GetThreadMgr(), pIME->_GetClientId(), TRUE);
-        }
-        else if (request.messageType == Global::DataToTsfWorkerThreadMsgType::SwitchToPuncEn)
-        {
-            pIME->GetCompositionProcessorEngine()->SetPunctuationMode(pIME->_GetThreadMgr(), pIME->_GetClientId(),
-                                                                      FALSE);
-        }
-        else if (request.messageType == Global::DataToTsfWorkerThreadMsgType::SwitchToPuncCn)
-        {
-            pIME->GetCompositionProcessorEngine()->SetPunctuationMode(pIME->_GetThreadMgr(), pIME->_GetClientId(),
-                                                                      TRUE);
-        }
-        else if (request.messageType == Global::DataToTsfWorkerThreadMsgType::SwitchToFullwidth)
-        {
-            pIME->GetCompositionProcessorEngine()->SetDoubleSingleByteMode(pIME->_GetThreadMgr(), pIME->_GetClientId(),
-                                                                           TRUE);
-        }
-        else if (request.messageType == Global::DataToTsfWorkerThreadMsgType::SwitchToHalfwidth)
-        {
-            pIME->GetCompositionProcessorEngine()->SetDoubleSingleByteMode(pIME->_GetThreadMgr(), pIME->_GetClientId(),
-                                                                           FALSE);
-        }
-        // Read all three compartments after applying the exact worker command.
-        // Sending a complete ordered snapshot prevents two queued status WMs
-        // from each observing/overwriting a different partial state.
-        SendCurrentImeStatusSnapshot(pIME);
-        break;
-    }
-    case WM_ConnectNamedpipe: {
-        if (Global::g_connected)
-        {
-            PostMessage(hWnd, WM_IpcReconnect, 0, 0);
-        }
-        break;
-    }
-    case WM_DisconnectNamedpipe: {
-        if (Global::g_connected)
-        {
-            // A newer OnSetThreadFocus already superseded this queued kill.
-            // Never let a stale focus-loss message deactivate the recovered
-            // client (the Win+. round-trip can produce exactly this ordering).
-            break;
-        }
-        KillTimer(hWnd, TIMER_CONNECT_ALL_NAMEDPIPE);
-        KillTimer(hWnd, TIMER_CONNECT_TO_TSF_NAMEDPIPE);
-        FlushNamedpipeFocusSessionReset();
-        pIME->_ipcReconnectDelayMs = CONNECT_NAMEDPIPE_RETRY_INTERVAL_MS;
-        pIME->_ipcConsecutiveFailures = 0;
-        break;
-    }
-    case WM_ConnectToTsfNamedpipe: {
-        SetTimer(hWnd, TIMER_CONNECT_TO_TSF_NAMEDPIPE, CONNECT_NAMEDPIPE_RETRY_INTERVAL_MS, nullptr);
-        break;
-    }
-    case WM_IpcWorkerDisconnected: {
-        // The worker posts this only after its OVERLAPPED read has completed,
-        // so it is now safe for the UI thread to close and recreate all pipes.
-        const HANDLE disconnectedPipe = reinterpret_cast<HANDLE>(wParam);
-        const UINT disconnectedGeneration = static_cast<UINT>(lParam);
-        if (!disconnectedPipe || disconnectedGeneration == 0 ||
-            disconnectedGeneration != pIME->_workerPipeGeneration.load(std::memory_order_acquire) ||
-            disconnectedPipe != GetToTsfWorkerThreadNamedpipe() ||
-            pIME->_hToTsfWorkerThreadPipe.load(std::memory_order_acquire) != nullptr)
-        {
-            // A delayed notification from an older registration must not tear
-            // down handles opened by a newer reconnect attempt.
-            break;
-        }
-        pIME->_workerCommitReady.store(false, std::memory_order_release);
-        // Preserve the visible raw composition before the transport reset
-        // cancels the local TSF text store.  If a key arrived after the reader
-        // thread closed Ready but before this message ran, its queued item
-        // remains behind this checkpoint.
-        pIME->_ArmDeferredRecoveryForTransport(pIME->_pContext);
-        MarkNamedpipeSessionDirtyForOwner(pIME);
-        CloseNamedpipe();
-        if (Global::g_connected)
-        {
-            pIME->_ipcReconnectDelayMs = CONNECT_NAMEDPIPE_RETRY_INTERVAL_MS;
-            SetTimer(hWnd, TIMER_CONNECT_ALL_NAMEDPIPE, pIME->_ipcReconnectDelayMs, nullptr);
-        }
-        break;
-    }
-    case WM_IpcSessionDirty: {
-        const UINT resetToken = static_cast<UINT>(wParam);
-        if (resetToken == 0)
-        {
-            // Worker-thread callbacks cannot access the UI thread's TLS IPC
-            // binding.  Let the owner thread allocate and post an exact reset
-            // token here.
-            MarkNamedpipeSessionDirtyForOwner(pIME);
-        }
-        else
-        {
-            pIME->_RequestLocalSessionReset(nullptr, resetToken);
-        }
-        break;
-    }
-    case WM_IpcReconnect: {
-        // Main and reply-pipe failures invalidate only their own TLS handle.
-        // Preserve a healthy worker read and let ConnectToAllNamedpipe reopen
-        // just the missing channel(s).
-        if (Global::g_connected)
-        {
-            const bool resetPending = pIME->_localSessionResetPending.load(std::memory_order_acquire);
-            const bool activated = !resetPending && EnsureNamedpipeFocusSessionActivated();
-            if (activated)
-            {
-                KillTimer(hWnd, TIMER_CONNECT_ALL_NAMEDPIPE);
-                pIME->_ipcReconnectDelayMs = CONNECT_NAMEDPIPE_RETRY_INTERVAL_MS;
-                pIME->_ipcConsecutiveFailures = 0;
-                pIME->_TryLeaveServerUnavailableFallback();
-                SendCurrentImeStatusSnapshot(pIME);
-                pIME->_ScheduleDeferredKeyDownDrain();
-                break;
-            }
-            pIME->_ipcReconnectDelayMs = CONNECT_NAMEDPIPE_RETRY_INTERVAL_MS;
-            SetTimer(hWnd, TIMER_CONNECT_ALL_NAMEDPIPE, pIME->_ipcReconnectDelayMs, nullptr);
-        }
-        break;
-    }
-    case WM_TIMER: {
-        if (wParam == TIMER_DEFERRED_FOCUS_LOSS)
-        {
-            KillTimer(hWnd, TIMER_DEFERRED_FOCUS_LOSS);
-            pIME->_focusLossDeferPending = false;
-            if (Global::g_connected)
-            {
-                // The document focus did not return within the deferral
-                // window, so this is a real focus loss (app switch), not a
-                // transient in-app route change (Excel cell-edit entry).
-                MarkNamedpipeFocusLost();
-                Global::g_connected = false;
-                PostMessage(hWnd, WM_DisconnectNamedpipe, 0, 0);
-            }
-            break;
-        }
-        if (wParam == TIMER_FOCUS_STATUS_RESEND)
-        {
-            KillTimer(hWnd, TIMER_FOCUS_STATUS_RESEND);
-            SendCurrentImeStatusSnapshot(pIME, true);
-            break;
-        }
-        if (wParam == TIMER_CONNECT_ALL_NAMEDPIPE)
-        {
-            // 如果用户已经切换走了，就不用继续重试
-            if (!Global::g_connected)
-            {
-                KillTimer(hWnd, TIMER_CONNECT_ALL_NAMEDPIPE);
-                pIME->_ipcConsecutiveFailures = 0;
-                break;
-            }
-
-            if (pIME->_localSessionResetPending.load(std::memory_order_acquire))
-            {
-                const UINT resetToken = pIME->_localSessionResetToken.load(std::memory_order_acquire);
-                pIME->_RequestLocalSessionReset(nullptr, resetToken);
-                if (pIME->_localSessionResetPending.load(std::memory_order_acquire))
-                {
-                    pIME->_ipcReconnectDelayMs =
-                        min(pIME->_ipcReconnectDelayMs * 2, CONNECT_NAMEDPIPE_MAX_RETRY_INTERVAL_MS);
-                    SetTimer(hWnd, TIMER_CONNECT_ALL_NAMEDPIPE, pIME->_ipcReconnectDelayMs, nullptr);
-                    break;
-                }
-            }
-
-            if (EnsureNamedpipeFocusSessionActivated())
-            {
-                KillTimer(hWnd, TIMER_CONNECT_ALL_NAMEDPIPE);
-                pIME->_ipcReconnectDelayMs = CONNECT_NAMEDPIPE_RETRY_INTERVAL_MS;
-                pIME->_ipcConsecutiveFailures = 0;
-                SendCurrentImeStatusSnapshot(pIME);
-                pIME->_ScheduleDeferredKeyDownDrain();
-                break;
-            }
-            // Keep retrying while this TSF thread owns UI focus. The server
-            // can be restarted independently of the host application.
-            pIME->_ipcReconnectDelayMs = min(pIME->_ipcReconnectDelayMs * 2, CONNECT_NAMEDPIPE_MAX_RETRY_INTERVAL_MS);
-            SetTimer(hWnd, TIMER_CONNECT_ALL_NAMEDPIPE, pIME->_ipcReconnectDelayMs, nullptr);
-            break;
-        }
-
-        if (wParam == TIMER_CONNECT_TO_TSF_NAMEDPIPE)
-        {
-            if (ConnectToTsfNamedpipe())
-            {
-                KillTimer(hWnd, TIMER_CONNECT_TO_TSF_NAMEDPIPE);
-                break;
-            }
-            break;
-        }
-
-        if (wParam == TIMER_REFRESH_LANG_BAR_THEME)
-        {
-            KillTimer(hWnd, TIMER_REFRESH_LANG_BAR_THEME);
-            pIME->_RefreshLanguageBarThemeIcons();
-            break;
-        }
-        break;
-    }
-    case WM_IMEActivation: {
-        // Retained only for message-number compatibility.  Main-pipe lifecycle
-        // messages no longer control floating-toolbar visibility.
-        break;
-    }
-    case WM_ThreadFocus: {
-        // Some Chromium/Electron window switches surface only as thread-focus
-        // changes. Refresh this thread's cached TSF language-bar item even when
-        // there was no document-focus transition.
-        pIME->_RefreshLanguageBarThemeIcons();
-        SendCurrentImeStatusSnapshot(pIME);
-        break;
-    }
-    case WM_DrainDeferredKeyDown: {
-        pIME->_DrainOneDeferredKeyDown();
-        break;
-    }
-    case WM_UpdateIMEStatus: {
-        SendCurrentImeStatusSnapshot(pIME);
-        break;
-    }
-    case WM_UpdateDoubleSingleByte: {
-        SendCurrentImeStatusSnapshot(pIME);
-        break;
-    }
-    case WM_UpdatePuncMode: {
-        SendCurrentImeStatusSnapshot(pIME);
-        break;
-    }
-    case WM_CommitCandidate: {
-        CMetasequoiaIME::WorkerCandidateCommit request;
-        if (!pIME->_TakeServerCandidateCommit(static_cast<UINT>(wParam), request))
-        {
-            break;
-        }
-        if (!pIME->_IsFocusSessionCurrent(request.focusToken) ||
-            !pIME->_IsCompositionEpochCurrent(request.compositionEpoch))
-        {
-            break;
-        }
-        ITfDocumentMgr *pDocMgrFocus = nullptr;
-        ITfContext *pContext = nullptr;
-
-        if (SUCCEEDED(pIME->_GetThreadMgr()->GetFocus(&pDocMgrFocus)) && pDocMgrFocus)
-        {
-            if (SUCCEEDED(pDocMgrFocus->GetTop(&pContext)) && pContext)
-            {
-                _KEYSTROKE_STATE KeystrokeState;
-                KeystrokeState.Category = CATEGORY_CANDIDATE;
-                KeystrokeState.Function = FUNCTION_FINALIZE_CANDIDATELIST;
-                pIME->_InvokeKeyHandler(pContext, 0, 0, 0, KeystrokeState, FANY_IME_UNSOLICITED_REQUEST_ID,
-                                        std::move(request.text), 0, request.compositionEpoch, request.focusToken);
-                pContext->Release();
-            }
-            pDocMgrFocus->Release();
-        }
-        break;
-    }
-    case WM_InsertText: {
-        CMetasequoiaIME::WorkerCandidateCommit request;
-        if (!pIME->_TakeServerCandidateCommit(static_cast<UINT>(wParam), request))
-        {
-            break;
-        }
-        if (!pIME->_IsFocusSessionCurrent(request.focusToken) ||
-            !pIME->_IsCompositionEpochCurrent(request.compositionEpoch))
-        {
-            break;
-        }
-        ITfDocumentMgr *pDocMgrFocus = nullptr;
-        ITfContext *pContext = nullptr;
-
-        if (SUCCEEDED(pIME->_GetThreadMgr()->GetFocus(&pDocMgrFocus)) && pDocMgrFocus)
-        {
-            if (SUCCEEDED(pDocMgrFocus->GetTop(&pContext)) && pContext)
-            {
-                _KEYSTROKE_STATE KeystrokeState;
-                KeystrokeState.Category = CATEGORY_COMPOSING;
-                KeystrokeState.Function = FUNCTION_INSERT_TEXT;
-                pIME->_InvokeKeyHandler(pContext, 0, 0, 0, KeystrokeState, FANY_IME_UNSOLICITED_REQUEST_ID,
-                                        std::move(request.text), 0, request.compositionEpoch, request.focusToken);
-                pContext->Release();
-            }
-            pDocMgrFocus->Release();
-        }
-        break;
-    }
-    case WM_UpdateVoiceComposition:
-        pIME->_DispatchUnsolicitedVoiceText(wParam, FUNCTION_UPDATE_VOICE_COMPOSITION);
-        break;
-    case WM_CommitVoiceComposition:
-        pIME->_DispatchUnsolicitedVoiceText(wParam, FUNCTION_COMMIT_VOICE_COMPOSITION);
-        break;
-    case WM_CancelVoiceComposition:
-        pIME->_DispatchUnsolicitedVoiceText(wParam, FUNCTION_CANCEL_VOICE_COMPOSITION);
-        break;
-    case WM_AsyncFinalizeCandidate: {
-        CMetasequoiaIME::AsyncKeyRequest request;
-        if (!pIME->_TakeAsyncKeyRequest(WM_AsyncFinalizeCandidate, static_cast<UINT>(wParam), request))
-        {
-            break;
-        }
-        if (!pIME->_IsFocusSessionCurrent(request.focusToken) ||
-            !pIME->_IsCompositionEpochCurrent(request.compositionEpoch))
-        {
-            pIME->_RetryDeferredKeyReplay(request.deferredReplayToken);
-            break;
-        }
-        PerfTimer timer;
-        ITfDocumentMgr *pDocMgrFocus = nullptr;
-        ITfContext *pContext = nullptr;
-
-        bool handedOffReplay = false;
-        if (SUCCEEDED(pIME->_GetThreadMgr()->GetFocus(&pDocMgrFocus)) && pDocMgrFocus)
-        {
-            if (SUCCEEDED(pDocMgrFocus->GetTop(&pContext)) && pContext)
-            {
-                _KEYSTROKE_STATE KeystrokeState;
-                KeystrokeState.Category = CATEGORY_CANDIDATE;
-                KeystrokeState.Function = FUNCTION_FINALIZE_CANDIDATELIST;
-                pIME->_InvokeKeyHandler(pContext, request.code, request.wch, 0, KeystrokeState, request.requestId, {},
-                                        0, request.compositionEpoch, request.focusToken, request.deferredReplayToken);
-                handedOffReplay = true;
-                pContext->Release();
-            }
-            pDocMgrFocus->Release();
-        }
-        if (!handedOffReplay)
-        {
-            pIME->_RetryDeferredKeyReplay(request.deferredReplayToken);
-        }
-        break;
-    }
-    case WM_AsyncPunctuationCommit: {
-        CMetasequoiaIME::AsyncKeyRequest request;
-        if (!pIME->_TakeAsyncKeyRequest(WM_AsyncPunctuationCommit, static_cast<UINT>(wParam), request))
-        {
-            break;
-        }
-        if (!pIME->_IsFocusSessionCurrent(request.focusToken) ||
-            !pIME->_IsCompositionEpochCurrent(request.compositionEpoch))
-        {
-            pIME->_RetryDeferredKeyReplay(request.deferredReplayToken);
-            break;
-        }
-        PerfTimer timer;
-        ITfDocumentMgr *pDocMgrFocus = nullptr;
-        ITfContext *pContext = nullptr;
-        const UINT code = request.code;
-        const WCHAR wch = request.wch;
-
-        bool handedOffReplay = false;
-        if (SUCCEEDED(pIME->_GetThreadMgr()->GetFocus(&pDocMgrFocus)) && pDocMgrFocus)
-        {
-            if (SUCCEEDED(pDocMgrFocus->GetTop(&pContext)) && pContext)
-            {
-                const bool useDirectPunctuationSession =
-                    pIME->_candidateMode == CANDIDATE_NONE && !pIME->_IsComposing();
-                if (useDirectPunctuationSession)
-                {
-                    pIME->_RequestDirectPunctuationEditSession(pContext, code, wch, request.requestId,
-                                                               std::move(request.prefetchedText), request.focusToken,
-                                                               request.compositionEpoch, request.deferredReplayToken);
-                    handedOffReplay = true;
-                }
-                else
-                {
-                    _KEYSTROKE_STATE KeystrokeState;
-                    KeystrokeState.Category = CATEGORY_COMPOSING;
-                    KeystrokeState.Function = FUNCTION_PUNCTUATION;
-                    pIME->_InvokeKeyHandler(pContext, code, wch, 0, KeystrokeState, request.requestId,
-                                            std::move(request.prefetchedText), 0, request.compositionEpoch,
-                                            request.focusToken, request.deferredReplayToken);
-                    handedOffReplay = true;
-                }
-                pContext->Release();
-            }
-            pDocMgrFocus->Release();
-        }
-        if (!handedOffReplay)
-        {
-            pIME->_RetryDeferredKeyReplay(request.deferredReplayToken);
-        }
-        break;
-    }
-    case WM_AsyncServerCandidateKey: {
-        CMetasequoiaIME::AsyncKeyRequest request;
-        if (!pIME->_TakeAsyncKeyRequest(WM_AsyncServerCandidateKey, static_cast<UINT>(wParam), request))
-        {
-            break;
-        }
-        if (!pIME->_IsFocusSessionCurrent(request.focusToken) ||
-            !pIME->_IsCompositionEpochCurrent(request.compositionEpoch))
-        {
-            pIME->_RetryDeferredKeyReplay(request.deferredReplayToken);
-            break;
-        }
-        const UINT code = request.code;
-        const WCHAR wch = request.wch;
-        FanyImeNamedpipeDataToTsf *receivedData = TryReadDataFromServerPipeWithTimeout(request.requestId);
-        if (receivedData->msg_type == Global::DataFromServerMsgType::TransportUnavailable)
-        {
-            // Keep the existing composition intact. A transport failure is
-            // not text and must never be committed to the application.
-            if (request.deferredReplayToken != 0)
-            {
-                pIME->_RetryDeferredKeyReplay(request.deferredReplayToken);
-            }
-            else
-            {
-                MarkNamedpipeSessionDirtyForOwner(pIME);
-            }
-            break;
-        }
-
-        if (receivedData->msg_type == Global::DataFromServerMsgType::CommitExactText)
-        {
-            pIME->_PostAsyncKeyRequest(WM_AsyncPunctuationCommit, code, wch, request.requestId,
-                                       receivedData->candidate_string, request.focusToken, request.compositionEpoch,
-                                       request.deferredReplayToken);
-        }
-        else if (receivedData->msg_type == Global::DataFromServerMsgType::Normal)
-        {
-            if (wch == 0)
-            {
-                pIME->_CompleteDeferredKeyReplay(request.deferredReplayToken);
-                break;
-            }
-            std::wstring commitText = receivedData->candidate_string;
-            if (code == VK_DECIMAL)
-            {
-                commitText.append(L".");
-            }
-            else if (pIME->_pCompositionProcessorEngine)
-            {
-                const WCHAR preceding = commitText.empty() ? 0 : commitText.back();
-                commitText.append(pIME->_ResolveSmartPunctuation(wch, preceding));
-            }
-            pIME->_PostAsyncKeyRequest(WM_AsyncPunctuationCommit, code, wch, request.requestId, std::move(commitText),
-                                       request.focusToken, request.compositionEpoch, request.deferredReplayToken);
-        }
-        else
-        {
-            pIME->_CompleteDeferredKeyReplay(request.deferredReplayToken);
-        }
-        // Navigation responses are acknowledgements only. The Server owns and
-        // refreshes candidate paging/selection state, so TSF must not apply the
-        // same movement to its presenter a second time.
-        break;
-    }
-    case WM_AsyncNumberCandidateCommit: {
-        CMetasequoiaIME::AsyncKeyRequest request;
-        if (!pIME->_TakeAsyncKeyRequest(WM_AsyncNumberCandidateCommit, static_cast<UINT>(wParam), request))
-        {
-            break;
-        }
-        if (!pIME->_IsFocusSessionCurrent(request.focusToken) ||
-            !pIME->_IsCompositionEpochCurrent(request.compositionEpoch))
-        {
-            pIME->_RetryDeferredKeyReplay(request.deferredReplayToken);
-            break;
-        }
-        PerfTimer timer;
-        ITfDocumentMgr *pDocMgrFocus = nullptr;
-        ITfContext *pContext = nullptr;
-
-        bool handedOffReplay = false;
-        if (SUCCEEDED(pIME->_GetThreadMgr()->GetFocus(&pDocMgrFocus)) && pDocMgrFocus)
-        {
-            if (SUCCEEDED(pDocMgrFocus->GetTop(&pContext)) && pContext)
-            {
-                _KEYSTROKE_STATE KeystrokeState;
-                KeystrokeState.Category = CATEGORY_CANDIDATE;
-                KeystrokeState.Function = FUNCTION_SELECT_BY_NUMBER;
-                pIME->_InvokeKeyHandler(pContext, request.code, request.wch, 0, KeystrokeState, request.requestId, {},
-                                        0, request.compositionEpoch, request.focusToken, request.deferredReplayToken);
-                handedOffReplay = true;
-                pContext->Release();
-            }
-            pDocMgrFocus->Release();
-        }
-        if (!handedOffReplay)
-        {
-            pIME->_RetryDeferredKeyReplay(request.deferredReplayToken);
-        }
-        break;
-    }
-    case WM_CleanupCandidatePresenter: {
-        pIME->_DrainPendingCandidatePresenterCleanup();
-        break;
-    }
-    case WM_RefreshLanguageBarTheme: {
-        if (wParam != 0)
-        {
-            pIME->_RefreshLanguageBarThemeIcons();
-            break;
-        }
-        SetTimer(hWnd, TIMER_REFRESH_LANG_BAR_THEME, REFRESH_LANG_BAR_THEME_DELAY_MS, nullptr);
-        break;
-    }
-    case WM_ApplyPunctuationLock: {
-        CCompositionProcessorEngine *engine = pIME->GetCompositionProcessorEngine();
-        if (engine && Global::IsPunctuationLocked())
-        {
-            engine->SetPunctuationMode(pIME->_GetThreadMgr(), pIME->_GetClientId(), TRUE);
-        }
-        SendCurrentImeStatusSnapshot(pIME);
-        break;
-    }
-    case WM_PairedPunctuationMoveLeft: {
-        const uint64_t focusToken = static_cast<uint64_t>(static_cast<uint32_t>(wParam)) |
-                                    (static_cast<uint64_t>(static_cast<uint32_t>(lParam)) << 32);
-        if (focusToken == 0 || !pIME->_IsFocusSessionCurrent(focusToken))
-        {
-            break;
-        }
-
-        INPUT inputs[2] = {};
-        inputs[0].type = INPUT_KEYBOARD;
-        inputs[0].ki.wVk = VK_LEFT;
-        inputs[1] = inputs[0];
-        inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-
-        SendInput(ARRAYSIZE(inputs), inputs, sizeof(INPUT));
-        break;
-    }
-    case WM_ReplaceRepeatedSmartPunctuation: {
-        const uint64_t focusToken = static_cast<uint64_t>(static_cast<uint32_t>(wParam)) |
-                                    (static_cast<uint64_t>(static_cast<uint32_t>(lParam)) << 32);
-        const WCHAR replacement = pIME->_pendingSmartPunctuationReplacement;
-        const bool requestCurrent = replacement != 0 && focusToken != 0 &&
-                                    focusToken == pIME->_pendingSmartPunctuationFocusToken &&
-                                    Global::SmartPunctuationRepeatToChineseEnabled.load(std::memory_order_relaxed) &&
-                                    pIME->_IsFocusSessionCurrent(focusToken) &&
-                                    GetForegroundWindow() == pIME->_pendingSmartPunctuationForegroundWindow &&
-                                    GetTickCount64() <= pIME->_pendingSmartPunctuationDeadline;
-
-        pIME->_pendingSmartPunctuationReplacement = 0;
-        pIME->_pendingSmartPunctuationFocusToken = 0;
-        pIME->_pendingSmartPunctuationForegroundWindow = nullptr;
-        pIME->_pendingSmartPunctuationDeadline = 0;
-        if (!requestCurrent)
-        {
-            break;
-        }
-
-        INPUT inputs[4] = {};
-        inputs[0].type = INPUT_KEYBOARD;
-        inputs[0].ki.wVk = VK_BACK;
-        inputs[0].ki.dwExtraInfo = SMART_PUNCTUATION_SENDINPUT_EXTRA_INFO;
-        inputs[1] = inputs[0];
-        inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-
-        inputs[2].type = INPUT_KEYBOARD;
-        inputs[2].ki.wScan = replacement;
-        inputs[2].ki.dwFlags = KEYEVENTF_UNICODE;
-        inputs[2].ki.dwExtraInfo = SMART_PUNCTUATION_SENDINPUT_EXTRA_INFO;
-        inputs[3] = inputs[2];
-        inputs[3].ki.dwFlags |= KEYEVENTF_KEYUP;
-
-        if (SendInput(ARRAYSIZE(inputs), inputs, sizeof(INPUT)) == ARRAYSIZE(inputs))
-        {
-            pIME->_smartPunctuationShadowChar = replacement;
-            pIME->_smartPunctuationShadowValid = true;
-        }
-        else
-        {
-            pIME->_InvalidateSmartPunctuationShadow();
-        }
-        break;
-    }
-    case WM_SETTINGCHANGE: {
-        // Registry may not be flushed yet when the broadcast arrives.
-        if (lParam && _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0)
-        {
-            SetTimer(hWnd, TIMER_REFRESH_LANG_BAR_THEME, REFRESH_LANG_BAR_THEME_DELAY_MS, nullptr);
-        }
-        break;
-    }
-    default:
-        return DefWindowProc(hWnd, message, wParam, lParam);
-    }
-    return 0;
 }
 
 //+---------------------------------------------------------------------------

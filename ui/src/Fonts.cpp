@@ -1,5 +1,6 @@
 #include "msimeui/Fonts.h"
 
+#include <atomic>
 #include <dwrite_2.h>
 #include <map>
 #include <mutex>
@@ -216,6 +217,14 @@ void ApplyUiFontFallback(IDWriteFactory *factory, IDWriteTextFormat *format)
                                 nullptr, nullptr, nullptr, 1.0f);
         }
 
+        // Everything else keeps the system fallback; without it a symbol the primary
+        // font lacks (arrows, math, Hangul, ...) had no fallback at all and drew tofu.
+        ComPtr<IDWriteFontFallback> systemFallback;
+        if (SUCCEEDED(factory2->GetSystemFontFallback(systemFallback.GetAddressOf())))
+        {
+            builder->AddMappings(systemFallback.Get());
+        }
+
         ComPtr<IDWriteFontFallback> customFallback;
         if (FAILED(builder->CreateFontFallback(customFallback.GetAddressOf())))
         {
@@ -257,5 +266,21 @@ void ApplyFontFallback(IDWriteFactory *factory, IDWriteTextFormat *format, const
     ComPtr<IDWriteFontFallback> fallback;
     if (SUCCEEDED(builder->CreateFontFallback(&fallback)))
         format1->SetFontFallback(fallback.Get());
+}
+
+namespace
+{
+std::atomic<DisplayTextTransform> g_displayTextTransform{nullptr};
+} // namespace
+
+void SetDisplayTextTransform(DisplayTextTransform transform)
+{
+    g_displayTextTransform.store(transform, std::memory_order_release);
+}
+
+std::wstring DisplayText(const std::wstring &text)
+{
+    const DisplayTextTransform transform = g_displayTextTransform.load(std::memory_order_acquire);
+    return transform && !text.empty() ? transform(text) : text;
 }
 } // namespace msimeui

@@ -90,6 +90,22 @@ void Scene::SetRoot(std::shared_ptr<Visual> root)
     arrangeDirtyRoot_ = root_.get();
 }
 
+void Scene::SetRootOffset(const PointF &offset)
+{
+    if (rootOffset_.x == offset.x && rootOffset_.y == offset.y)
+    {
+        return;
+    }
+    rootOffset_ = offset;
+    // The root gets the viewport minus the offset, so its available size changes
+    // too and it has to be measured again, not only re-arranged.
+    measureDirty_ = true;
+    arrangeDirty_ = true;
+    measureDirtySource_ = root_.get();
+    arrangeDirtyRoot_ = root_.get();
+    InvalidateVisual();
+}
+
 void Scene::Attach(Window *window)
 {
     window_ = window;
@@ -134,7 +150,10 @@ void Scene::Layout(const SizeF &size)
         return;
     }
 
-    const SizeF innerSize = size;
+    // The offset moves the root's origin; the root keeps to the viewport, so it
+    // gets what is left past the offset instead of running off the far edges.
+    const SizeF innerSize = {(std::max)(0.0f, size.width - rootOffset_.x),
+                             (std::max)(0.0f, size.height - rootOffset_.y)};
     if (needsMeasure)
     {
         const bool canUseDirtyPath = !sizeChanged && measureDirtySource_ && measureDirtySource_ != root_.get();
@@ -145,7 +164,7 @@ void Scene::Layout(const SizeF &size)
     }
     if (needsArrange)
     {
-        const RectF rootSlot = {0.0f, 0.0f, innerSize.width, innerSize.height};
+        const RectF rootSlot = {rootOffset_.x, rootOffset_.y, innerSize.width, innerSize.height};
         if (!needsMeasure && !sizeChanged && arrangeDirtyRoot_ && arrangeDirtyRoot_ != root_.get() &&
             arrangeDirtyRoot_->HasArrangeSlot())
         {
@@ -360,6 +379,12 @@ void Scene::Render(DeviceResources &deviceResources)
             popup.visual->Render(deviceResources);
         }
     }
+    nextFrameDeadline_ = deviceResources.GetNextAnimationDeadline();
+}
+
+std::optional<std::chrono::steady_clock::time_point> Scene::GetNextFrameDeadline() const
+{
+    return nextFrameDeadline_;
 }
 
 Visual *Scene::FindVisualAt(const PointF &point)
@@ -401,7 +426,27 @@ bool Scene::OnMouseWheel(const POINT &point, short delta, WPARAM keyState)
             return true;
         }
     }
-    return root_ ? root_->OnMouseWheel(point, delta, keyState) : false;
+    if (!root_)
+    {
+        return false;
+    }
+
+    // Offer the wheel to the visual under the cursor first and bubble it up through its
+    // ancestors, so the innermost scrollable area wins, like in a browser. The root is
+    // the last ancestor, which keeps the old root-only behavior as the fallback.
+    Visual *start = window_ ? FindVisualAt(window_->ClientPixelsToDips(point)) : nullptr;
+    for (Visual *visual = start; visual; visual = visual->GetParentVisual())
+    {
+        if (visual->OnMouseWheel(point, delta, keyState))
+        {
+            return true;
+        }
+        if (visual == root_.get())
+        {
+            return false;
+        }
+    }
+    return root_->OnMouseWheel(point, delta, keyState);
 }
 
 bool Scene::OnTimer(UINT_PTR timerId)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Brush.h"
+#include "ScrollAxis.h"
 #include "Types.h"
 
 #include <dwrite.h>
@@ -30,6 +31,14 @@ enum class VerticalAlignment
     Leading,
     Center,
     Trailing,
+};
+
+enum class ImageStretch
+{
+    None,
+    Fill,
+    Uniform,
+    UniformToFill,
 };
 
 enum class GridUnitType
@@ -160,6 +169,7 @@ class StackPanel : public Panel
 {
   public:
     explicit StackPanel(float spacing = 0.0f);
+    void SetSpacing(float spacing);
     void SetHorizontalContentAlignment(HorizontalAlignment alignment);
     void SetVerticalContentAlignment(VerticalAlignment alignment);
 
@@ -219,10 +229,69 @@ class WrapPanel : public Panel
     std::vector<RowItem> rowItems_;
 };
 
+// Absolute placement: each child sits at the (x, y) given to AddChildAt, in DIPs from the
+// panel's padded top-left corner, at its own measured size. The panel measures to the
+// smallest box that holds every child. Later children draw on top and win hit tests.
+class OverlayPanel : public Panel
+{
+  public:
+    void AddChildAt(std::shared_ptr<Visual> child, float x, float y);
+    // Moves a child already in the panel; does nothing for any other visual.
+    void SetChildPosition(const Visual *child, float x, float y);
+    PointF GetChildPosition(const Visual *child) const;
+
+    SizeF Measure(const SizeF &availableSize) override;
+    void Arrange(const RectF &finalRect) override;
+    void Render(DeviceResources &deviceResources) override;
+
+  private:
+    // Every child needs a position, so AddChildAt is the only way in.
+    using Panel::AddChild;
+
+    std::vector<PointF> positions_;
+    std::vector<SizeF> measuredChildren_;
+};
+
 class ScrollViewer : public Visual
 {
   public:
+    struct Appearance
+    {
+        // Width the scrollbar takes from the content while it is shown; 0 lays the
+        // bar over the content.
+        float reservedWidth = 20.0f;
+        // Hit area along the right edge, and the drawn thumb inside it.
+        float trackWidth = 10.0f;
+        float thumbWidth = 10.0f;
+        // Gap between the thumb and the track ends / the right edge.
+        float thumbInset = 0.0f;
+        float thumbRightInset = 0.0f;
+        float thumbMinLength = 36.0f;
+        float cornerRadius = 4.0f;
+        bool drawTrack = true;
+        // Alpha 0 falls back to ThemeManager's track / thumb colors.
+        D2D1_COLOR_F trackColor = D2D1::ColorF(0, 0.0f);
+        D2D1_COLOR_F thumbColor = D2D1::ColorF(0, 0.0f);
+        D2D1_COLOR_F thumbHoverColor = D2D1::ColorF(0, 0.0f);
+        // Thumb turns to the hover color only while the pointer is over the thumb
+        // itself (WebKit) rather than anywhere over the track.
+        bool hoverThumbOnly = false;
+        // Distance of one notch at the system's default of 3 lines per notch; other
+        // "lines to scroll" settings scale it, "one screen" scrolls a page.
+        float wheelStep = 72.0f;
+        // Wheel scrolling glides there over this time; 0 jumps.
+        double smoothScrollMs = 0.0;
+    };
+
     explicit ScrollViewer(std::shared_ptr<Visual> content);
+
+    void SetAppearance(const Appearance &appearance);
+    float GetScrollOffset() const;
+    float GetMaxScrollOffset() const;
+    // Jumps without animation, clamped to the content.
+    void SetScrollOffset(float offset);
+    // Scrolls just enough to bring `rect` (DIPs, window space) into view.
+    void ScrollIntoView(const RectF &rect);
 
     SizeF Measure(const SizeF &availableSize) override;
     void Arrange(const RectF &finalRect) override;
@@ -242,17 +311,28 @@ class ScrollViewer : public Visual
   private:
     void RefreshViewport();
     void ClampScrollOffset();
+    void ApplyScrollOffset(float offset);
+    ScrollExtent GetVerticalExtent() const;
+    ScrollTrack GetVerticalTrack() const;
     RectF GetScrollbarTrackRect() const;
     RectF GetScrollbarThumbRect() const;
     bool HasVerticalScrollbar() const;
     void UpdateContentLayout();
 
     std::shared_ptr<Visual> content_;
+    Appearance appearance_{};
     SizeF measuredContent_ = {};
     float scrollOffsetY_ = 0.0f;
+    // Smooth wheel scrolling while `scrollAnimating_`; each notch starts a new glide from
+    // where the last one is. `scrollFrameMs_` is the time of the last frame drawn.
+    ScrollGlide glide_{};
+    double scrollFrameMs_ = 0.0;
+    bool scrollAnimating_ = false;
     bool scrollbarHovered_ = false;
+    bool thumbHovered_ = false;
     bool scrollbarDragging_ = false;
-    float scrollbarDragOffsetY_ = 0.0f;
+    // Where along the thumb the pointer holds it while dragging.
+    float scrollbarGrip_ = 0.0f;
 };
 
 class Grid : public Visual
@@ -333,6 +413,80 @@ class Border : public Container
     Brush brush_;
 };
 
+// One gaussian-blurred rounded-rect layer of a card drop shadow.
+struct ShadowPass
+{
+    float sigma;   // blur standard deviation, DIP
+    float alpha;   // layer opacity 0..1
+    float offsetX; // DIP, positive = right
+    float offsetY; // DIP, positive = down
+
+    bool operator==(const ShadowPass &other) const
+    {
+        return sigma == other.sigma && alpha == other.alpha && offsetX == other.offsetX && offsetY == other.offsetY;
+    }
+};
+
+// Gaussian drop shadow of a rounded rectangle, blurred once into a bitmap and reused.
+// Far enough from the corners a blurred edge no longer changes along it, so the bitmap
+// is built for a box just long enough to reach that straight stretch and drawn
+// nine-sliced: a box that only grows or shrinks keeps the same bitmap.
+class ShadowCache
+{
+  public:
+    // `scale` shrinks the shadow geometry, `opacity` dims every pass. Returns false when
+    // nothing could be drawn (no device context behind `target`).
+    bool Render(ID2D1RenderTarget *target, const RectF &bounds, float radius, const ShadowPass *passes, size_t count,
+                float scale = 1.0f, float opacity = 1.0f);
+    void Reset();
+
+  private:
+    // What the bitmap can be drawn on: the Direct2D device behind a device context (a
+    // drawing surface hands out a new context every frame), else the render target itself.
+    Microsoft::WRL::ComPtr<IUnknown> owner_;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap_;
+    // Size of the box the bitmap was blurred for, not of the box drawn now.
+    SizeF size_ = {};
+    float radius_ = 0.0f;
+    float scale_ = 0.0f;
+    float opacity_ = 0.0f;
+    float dpiX_ = 0.0f;
+    float dpiY_ = 0.0f;
+    std::vector<ShadowPass> passes_;
+};
+
+// CSS `border-image` with `border-image-repeat: stretch`. The source image is cut along `slice`
+// (image pixels, like the numbers of `border-image-slice`) and drawn into borders `width` wide
+// (DIPs, like `border-image-width`): corners scale from slice to width, edges stretch along
+// their length, the middle stretches both ways and is drawn only with `fill`.
+// 同 CSS border-image-repeat。Stretch 拉伸填满；Repeat 按源图原尺寸平铺、末尾截断；
+// Round 平铺并等比缩放到整数块，边缘不截断；Space 按源图原尺寸平铺，剩余空间均分成块间空隙
+// （放不下两块时退回 Stretch）。
+enum class NineSliceRepeat
+{
+    Stretch,
+    Repeat,
+    Round,
+    Space,
+};
+
+struct NineSlice
+{
+    Thickness slice;
+    Thickness width;
+    bool fill = true;
+    // repeatX 作用于上、中、下三段（横向），repeatY 作用于左、中、右三段（纵向）；四角永远拉伸。
+    NineSliceRepeat repeatX = NineSliceRepeat::Stretch;
+    NineSliceRepeat repeatY = NineSliceRepeat::Stretch;
+};
+
+// Draws `bitmap` nine-sliced into `destination` (DIPs). Bitmap sizes are read in DIPs at 96 DPI,
+// one DIP per image pixel, as DeviceResources creates them. Slices larger than the image are
+// clamped to it, and when two opposite widths do not fit into the box they are all scaled down
+// by the same factor, as CSS does. Part edges land on device pixels so the parts meet seamlessly.
+void DrawNineSlice(ID2D1RenderTarget *target, ID2D1Bitmap *bitmap, const RectF &destination, const NineSlice &nineSlice,
+                   float opacity = 1.0f);
+
 class Card : public Panel
 {
   public:
@@ -340,17 +494,54 @@ class Card : public Panel
 
     void SetBrush(Brush brush);
     void SetPadding(float padding);
+    // 四边独立的内边距，给 v2 皮肤的 content_insets_dip 用。
+    void SetPadding(Thickness padding);
     void SetShadowScale(float scale);
+    // Multiplies every shadow pass alpha; 1.0 keeps the built-in intensity.
+    void SetShadowOpacity(float opacity);
+    // Replaces the built-in diffuse shadow with explicit gaussian passes (e.g. to match
+    // a themed drop shadow). An empty list (the default) keeps the built-in shadow.
+    void SetShadowPasses(const std::vector<ShadowPass> &passes);
+    // Turns the drop shadow off entirely; enabled by default.
+    void SetShadowEnabled(bool enabled);
+    // Keeps the shadow out from under the card shape. A card with a translucent fill
+    // (e.g. over a backdrop) would otherwise show its own shadow through itself.
+    void SetShadowOutsideOnly(bool outsideOnly);
+    // Draws an image file over the fill and under the children, clipped to the rounded
+    // card shape. An empty path removes it. Animated images play (DeviceResources::GetImageFrame).
+    void SetBackgroundImage(std::wstring filePath, ImageStretch stretch = ImageStretch::UniformToFill,
+                            float opacity = 1.0f);
+    // Nine-sliced panel image (see NineSlice) over the fill and under the stroke and children.
+    // Like CSS border-image it is not clipped to the corner radius. Replaces SetBackgroundImage.
+    // Animated images play, though a panel is usually best left still.
+    void SetBackgroundNineSlice(std::wstring filePath, const NineSlice &nineSlice, float opacity = 1.0f);
 
     SizeF Measure(const SizeF &availableSize) override;
     void Arrange(const RectF &finalRect) override;
     void Render(DeviceResources &deviceResources) override;
 
   private:
+    void RenderShadow(ID2D1RenderTarget *target);
+    void RenderBackgroundImage(DeviceResources &deviceResources, ID2D1RenderTarget *target,
+                               const D2D1_ROUNDED_RECT &shape);
+
     Brush brush_;
-    float padding_ = 0.0f;
+    Thickness padding_ = {};
+    std::wstring backgroundImage_;
+    ImageStretch backgroundStretch_ = ImageStretch::UniformToFill;
+    float backgroundOpacity_ = 1.0f;
+    bool backgroundNineSlice_ = false;
+    NineSlice nineSlice_;
     float shadowScale_ = 1.0f;
+    float shadowOpacity_ = 1.0f;
+    std::vector<ShadowPass> shadowPasses_;
+    bool shadowEnabled_ = true;
+    bool shadowOutsideOnly_ = false;
     SizeF childSize_ = {};
+
+    // All blur passes composed into one bitmap. Rebuilding the blur inputs and
+    // effects dominated the card's repaints.
+    ShadowCache shadowCache_;
 };
 
 class TextBlock : public Visual
@@ -368,13 +559,21 @@ class TextBlock : public Visual
     void SetCaretIndex(size_t index);
     void SetCaretColor(D2D1_COLOR_F color);
     void ClearCaret();
+    // Fills the block's bounds behind the text. Alpha 0 draws nothing.
+    void SetBackground(D2D1_COLOR_F fill, float cornerRadius);
+    // A horizontal rule along the bottom edge, below the text. The block grows
+    // by the rule's width; width <= 0 or alpha 0 removes it.
+    void SetBottomRule(D2D1_COLOR_F color, float width);
 
     SizeF Measure(const SizeF &availableSize) override;
     void Arrange(const RectF &finalRect) override;
     void Render(DeviceResources &deviceResources) override;
 
   private:
+    SizeF MeasureText(const SizeF &availableSize);
+    float BottomRuleWidth() const;
     void InvalidateTextLayoutCache();
+    void InvalidateTextFormatCache();
 
     std::wstring text_;
     float fontSize_ = 16.0f;
@@ -389,10 +588,19 @@ class TextBlock : public Visual
     float letterSpacing_ = 0.0f;
     bool showCaret_ = false;
     size_t caretIndex_ = 0;
+    D2D1_COLOR_F background_ = D2D1::ColorF(0, 0.0f);
+    float backgroundRadius_ = 0.0f;
+    D2D1_COLOR_F bottomRuleColor_ = D2D1::ColorF(0, 0.0f);
+    float bottomRuleWidth_ = 0.0f;
     SizeF measured_ = {};
     std::wstring cachedFontFamily_;
     float cachedLayoutWidth_ = -1.0f;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> cachedTextLayout_;
+    // The format (family, size, weight, alignment, fallback) outlives text and
+    // caret changes; building it, and a custom fallback chain in particular,
+    // cost more than the layout itself on every keystroke.
+    std::wstring cachedFormatFamily_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> cachedTextFormat_;
 };
 
 class Spacer : public Visual

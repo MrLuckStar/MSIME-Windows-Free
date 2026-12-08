@@ -1,8 +1,8 @@
 #include "tests/includes/test_framework.h"
 #include "tests/includes/test_utf8_path.h"
 
-#include "MetasequoiaImeEngine/core/data_path.h"
-#include "MetasequoiaImeEngine/user_dictionary/user_dictionary_journal.h"
+#include "engine/core/data_path.h"
+#include "engine/user_dictionary/user_dictionary_journal.h"
 
 #include <windows.h>
 
@@ -53,8 +53,7 @@ TEST_CASE(filesystem_narrow_conversions_are_utf8_not_ansi)
 TEST_CASE(user_dictionary_journal_round_trips_under_non_ascii_path)
 {
     namespace fs = std::filesystem;
-    const fs::path unique_root =
-        fs::temp_directory_path() / (L"msime-journal-test-" + std::to_wstring(GetCurrentProcessId()));
+    const fs::path unique_root = test::TempRoot() / (L"msime-journal-test-" + std::to_wstring(GetCurrentProcessId()));
 
     std::error_code ec;
     fs::remove_all(unique_root, ec);

@@ -1,13 +1,15 @@
 #include "msimeui/Window.h"
 
+#include "msimeui/Animation.h"
 #include "msimeui/Application.h"
 #include "msimeui/Theme.h"
 #include "DebugLog.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <d2d1.h>
 #include <dwmapi.h>
-#include <sstream>
 #include <windowsx.h>
 
 namespace msimeui
@@ -92,9 +94,175 @@ bool Window::Create()
         {
             SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
         }
-        SetTimer(hwnd_, 1, GetCaretBlinkTime(), nullptr);
+        StartCaretTimer();
     }
     return hwnd_ != nullptr;
+}
+
+void Window::StartCaretTimer()
+{
+    if (hwnd_)
+    {
+        SetTimer(hwnd_, 1, GetCaretBlinkTime(), nullptr);
+    }
+}
+
+void Window::SetQuitOnDestroy(bool quit)
+{
+    quitOnDestroy_ = quit;
+}
+
+void Window::SetBackgroundColor(const D2D1_COLOR_F &color)
+{
+    backgroundColor_ = color;
+    hasBackgroundColor_ = true;
+    Invalidate();
+}
+
+void Window::SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE mode)
+{
+    textAntialiasMode_ = mode;
+    Invalidate();
+}
+
+void Window::SetCompositionRendering(bool enabled, bool opaque)
+{
+    deviceResources_.SetCompositionOpaque(opaque);
+    if (composition_ == enabled)
+    {
+        return;
+    }
+    composition_ = enabled;
+    deviceResources_.DiscardTarget();
+    Invalidate();
+}
+
+void Window::RequestAnimationFrame()
+{
+    // Invalidating while painting would be validated again by EndPaint; OnPaint asks
+    // for the next frame once it is done instead.
+    animationRequested_ = true;
+    if (!painting_ && hwnd_)
+    {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+double Window::GetFrameTime() const
+{
+    return painting_ ? frameTimeMs_ : NowMs();
+}
+
+double Window::NextFrameTimeMs() const
+{
+    const double now = NowMs();
+    if (!composition_)
+    {
+        return now;
+    }
+    // A composition swap chain shows the frame at the next vertical blank. Animating to
+    // that time instead of to when painting happened to start keeps the steps between
+    // frames even: the paint start wobbles by a few milliseconds after each DwmFlush,
+    // and at scrolling speed that is several pixels of judder.
+    DWM_TIMING_INFO timing = {};
+    timing.cbSize = sizeof(timing);
+    static const double frequency = [] {
+        LARGE_INTEGER value = {};
+        QueryPerformanceFrequency(&value);
+        return static_cast<double>(value.QuadPart);
+    }();
+    if (FAILED(DwmGetCompositionTimingInfo(nullptr, &timing)) || timing.qpcRefreshPeriod == 0 || frequency <= 0.0)
+    {
+        return now;
+    }
+    const double period = static_cast<double>(timing.qpcRefreshPeriod) * 1000.0 / frequency;
+    const double vblank = static_cast<double>(timing.qpcVBlank) * 1000.0 / frequency;
+    // qpcVBlank is the vertical blank the compositor is working towards, which may lie a
+    // period or two ahead; only its place on the refresh grid matters here.
+    if (period < 2.0 || period > 100.0 || std::fabs(vblank - now) > 1000.0)
+    {
+        return now;
+    }
+    return vblank + std::ceil((now - vblank) / period) * period;
+}
+
+void Window::RefreshHover()
+{
+    if (!hwnd_)
+    {
+        return;
+    }
+    POINT screen = {};
+    GetCursorPos(&screen);
+    if (WindowFromPoint(screen) != hwnd_ || GetCapture() == hwnd_)
+    {
+        return;
+    }
+    POINT point = screen;
+    ScreenToClient(hwnd_, &point);
+    RECT client = {};
+    GetClientRect(hwnd_, &client);
+    if (!PtInRect(&client, point))
+    {
+        return;
+    }
+    UpdateHover(point);
+    SetCursor(hoveredVisual_ ? hoveredVisual_->GetCursor() : LoadCursor(nullptr, IDC_ARROW));
+}
+
+void Window::UpdateHover(const POINT &point)
+{
+    Visual *hoverTarget = scene_ ? scene_->FindVisualAt(ClientPixelsToDips(point)) : nullptr;
+    if (hoveredVisual_ == hoverTarget)
+    {
+        return;
+    }
+    if (hoveredVisual_)
+    {
+        hoveredVisual_->OnMouseLeave();
+    }
+    hoveredVisual_ = hoverTarget;
+    if (hoveredVisual_)
+    {
+        hoveredVisual_->OnMouseEnter();
+    }
+}
+
+LRESULT Window::OnLeftButtonDown(WPARAM wParam, LPARAM lParam)
+{
+    const POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    if (!scene_)
+    {
+        return 0;
+    }
+    const PointF dipPoint = ClientPixelsToDips(point);
+    Visual *target = scene_->FindVisualAt(dipPoint);
+    scene_->DismissPopupsForClick(dipPoint, target);
+    target = scene_->FindVisualAt(dipPoint);
+    Visual *focusTarget = scene_->FindFocusableAt(dipPoint);
+    Visual *dispatchTarget = focusTarget ? focusTarget : target;
+    MSIMEUI_DEBUG_LOG("WM_LBUTTONDOWN point=(" << point.x << "," << point.y << ") target=" << target << " focusTarget="
+                                               << focusTarget << " dispatchTarget=" << dispatchTarget);
+    if (focusTarget && focusTarget->IsFocusable())
+    {
+        SetFocusedVisual(focusTarget);
+        if (stealFocusOnClick_)
+        {
+            SetFocus(hwnd_);
+        }
+    }
+    else if (!focusTarget)
+    {
+        // A non-focusable mouse target can retain the current keyboard focus (e.g. a searchable menu).
+        // Only a click with no such target ends the previous control's edit session.
+        SetFocusedVisual(nullptr);
+    }
+    capturedVisual_ = dispatchTarget;
+    if (dispatchTarget && dispatchTarget->OnMouseDown(point, wParam))
+    {
+        SetCapture(hwnd_);
+    }
+    return 0;
 }
 
 bool Window::AdoptExistingHwnd(HWND hwnd)
@@ -149,8 +317,26 @@ DeviceResources &Window::GetDeviceResources()
     return deviceResources_;
 }
 
+void Window::SetDpiOverride(FLOAT dpi)
+{
+    const FLOAT normalized = dpi > 0.0f ? dpi : 0.0f;
+    if (normalized == dpiOverride_)
+    {
+        return;
+    }
+    dpiOverride_ = normalized;
+    // The presenter usually drives its own DeviceResources for composition,
+    // but the HwndRenderTarget path (OnPaint) must not keep rendering at the
+    // stale system DPI.
+    deviceResources_.SetDpiOverride(dpi);
+}
+
 float Window::GetDpi() const
 {
+    if (dpiOverride_ > 0.0f)
+    {
+        return dpiOverride_;
+    }
     return hwnd_ ? static_cast<float>(GetDpiForWindow(hwnd_)) : 96.0f;
 }
 
@@ -297,52 +483,39 @@ LRESULT Window::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 {
     switch (message)
     {
-    case WM_LBUTTONDOWN: {
-        const POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        if (scene_)
-        {
-            const PointF dipPoint = ClientPixelsToDips(point);
-            Visual *target = scene_->FindVisualAt(dipPoint);
-            Visual *focusTarget = scene_->FindFocusableAt(dipPoint);
-            scene_->DismissPopupsForClick(dipPoint, target);
-            target = scene_->FindVisualAt(dipPoint);
-            focusTarget = scene_->FindFocusableAt(dipPoint);
-            Visual *dispatchTarget = focusTarget ? focusTarget : target;
-            {
-                std::ostringstream log;
-                log << "WM_LBUTTONDOWN point=(" << point.x << "," << point.y << ") target=" << target
-                    << " focusTarget=" << focusTarget << " dispatchTarget=" << dispatchTarget;
-                DebugLog(log.str());
-            }
-            if (focusTarget && focusTarget->IsFocusable())
-            {
-                SetFocusedVisual(focusTarget);
-                if (stealFocusOnClick_)
-                {
-                    SetFocus(hwnd_);
-                }
-            }
-            capturedVisual_ = dispatchTarget;
-            if (dispatchTarget && dispatchTarget->OnMouseDown(point, wParam))
-            {
-                SetCapture(hwnd_);
-                return 0;
-            }
-        }
-        return 0;
-    }
+    case WM_LBUTTONDOWN:
+    // A class with CS_DBLCLKS turns every second click into this; it is still a press.
+    case WM_LBUTTONDBLCLK:
+        return OnLeftButtonDown(wParam, lParam);
 
     case WM_LBUTTONUP: {
         const POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         Visual *target = capturedVisual_ ? capturedVisual_ : focusedVisual_;
+        capturedVisual_ = nullptr;
         if (target)
         {
             target->OnMouseUp(point, wParam);
         }
-        capturedVisual_ = nullptr;
-        ReleaseCapture();
+        if (GetCapture() == hwnd_)
+        {
+            ReleaseCapture();
+        }
         return 0;
     }
+
+    case WM_CAPTURECHANGED:
+        // Capture taken away mid-press (a modal dialog, Alt+Tab): end the press so the
+        // visual does not stay in its pressed or dragging state.
+        if (reinterpret_cast<HWND>(lParam) != hwnd_ && capturedVisual_)
+        {
+            Visual *target = capturedVisual_;
+            capturedVisual_ = nullptr;
+            POINT point = {};
+            GetCursorPos(&point);
+            ScreenToClient(hwnd_, &point);
+            target->OnMouseUp(point, 0);
+        }
+        return 0;
 
     case WM_RBUTTONUP: {
         const POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -374,24 +547,10 @@ LRESULT Window::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         }
 
         const POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        UpdateCursorForClientPoint(point);
-        Visual *hoverTarget = nullptr;
-        if (scene_)
-        {
-            hoverTarget = scene_->FindVisualAt(ClientPixelsToDips(point));
-        }
-        if (hoveredVisual_ != hoverTarget)
-        {
-            if (hoveredVisual_)
-            {
-                hoveredVisual_->OnMouseLeave();
-            }
-            hoveredVisual_ = hoverTarget;
-            if (hoveredVisual_)
-            {
-                hoveredVisual_->OnMouseEnter();
-            }
-        }
+        // One hit test serves both the hover state and the cursor.
+        UpdateHover(point);
+        Visual *hoverTarget = hoveredVisual_;
+        SetCursor(hoverTarget ? hoverTarget->GetCursor() : LoadCursor(nullptr, IDC_ARROW));
 
         if (capturedVisual_)
         {
@@ -421,6 +580,8 @@ LRESULT Window::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_MOUSEWHEEL:
         if (OnMouseWheel(wParam, lParam))
         {
+            // Content moved under a still cursor.
+            RefreshHover();
             return 0;
         }
         break;
@@ -459,6 +620,12 @@ LRESULT Window::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_TIMER:
+        if (wParam == kImageAnimationTimerId)
+        {
+            KillTimer(hwnd_, kImageAnimationTimerId);
+            Invalidate();
+            return 0;
+        }
         if (focusedVisual_ && focusedVisual_->OnTimer(wParam))
         {
             return 0;
@@ -509,7 +676,11 @@ LRESULT Window::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 
     case WM_DESTROY:
         KillTimer(hwnd_, 1);
-        PostQuitMessage(0);
+        KillTimer(hwnd_, kImageAnimationTimerId);
+        if (quitOnDestroy_)
+        {
+            PostQuitMessage(0);
+        }
         return 0;
 
     default:
@@ -524,11 +695,16 @@ void Window::OnPaint()
     PAINTSTRUCT paint = {};
     BeginPaint(hwnd_, &paint);
 
-    if (deviceResources_.EnsureForWindow(hwnd_))
+    painting_ = true;
+    animationRequested_ = false;
+    frameTimeMs_ = NextFrameTimeMs();
+    if (composition_ ? deviceResources_.EnsureForComposition(hwnd_) : deviceResources_.EnsureForWindow(hwnd_))
     {
         ID2D1RenderTarget *target = deviceResources_.GetRenderTarget();
+        deviceResources_.BeginFrame();
         target->BeginDraw();
-        target->Clear(ThemeManager::GetCurrent().windowBackground);
+        target->SetTextAntialiasMode(textAntialiasMode_);
+        target->Clear(hasBackgroundColor_ ? backgroundColor_ : ThemeManager::GetCurrent().windowBackground);
         if (scene_)
         {
             RECT rc = {};
@@ -538,14 +714,49 @@ void Window::OnPaint()
             scene_->Render(deviceResources_);
         }
 
-        const HRESULT hr = target->EndDraw();
-        if (hr == D2DERR_RECREATE_TARGET)
+        HRESULT hr = target->EndDraw();
+        if (SUCCEEDED(hr) && composition_)
+        {
+            hr = deviceResources_.Present();
+        }
+        if (hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
         {
             deviceResources_.DiscardTarget();
         }
+        else if (FAILED(hr))
+        {
+            MSIMEUI_DEBUG_LOG("Window::OnPaint EndDraw failed hr=0x" << std::hex << static_cast<unsigned long>(hr));
+        }
     }
+    painting_ = false;
 
     EndPaint(hwnd_, &paint);
+    // Animated images change at their own frame times, far apart compared with the display
+    // rate, so they get a one-shot timer for the next change instead of a frame loop.
+    const auto imageDeadline = deviceResources_.GetNextAnimationDeadline();
+    // An adopted HWND belongs to a host that may not route WM_TIMER back here; it schedules
+    // its own frames from the same deadline.
+    if (imageDeadline && !animationRequested_ && !adoptedHwnd_)
+    {
+        const auto wait =
+            std::chrono::ceil<std::chrono::milliseconds>(*imageDeadline - DeviceResources::AnimationClock::now());
+        SetTimer(hwnd_, kImageAnimationTimerId, static_cast<UINT>((std::max)(wait.count(), 1LL)), nullptr);
+    }
+    else
+    {
+        KillTimer(hwnd_, kImageAnimationTimerId);
+    }
+    if (animationRequested_)
+    {
+        // The HWND target presents in step with the display; a composition swap chain
+        // does not, so wait for the next composition to pace the animation at the
+        // refresh rate instead of spinning.
+        if (composition_)
+        {
+            DwmFlush();
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 void Window::OnSize()
@@ -626,17 +837,10 @@ void Window::SetFocusedVisual(Visual *visual)
 {
     if (focusedVisual_ == visual)
     {
-        std::ostringstream log;
-        log << "SetFocusedVisual unchanged visual=" << visual;
-        DebugLog(log.str());
         return;
     }
 
-    {
-        std::ostringstream log;
-        log << "SetFocusedVisual old=" << focusedVisual_ << " new=" << visual;
-        DebugLog(log.str());
-    }
+    MSIMEUI_DEBUG_LOG("SetFocusedVisual old=" << focusedVisual_ << " new=" << visual);
 
     if (focusedVisual_)
     {

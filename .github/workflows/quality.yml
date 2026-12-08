@@ -7,13 +7,13 @@ permissions:
 jobs:
   workflows:
     name: Workflow validation
-    runs-on: ubuntu-24.04
+    runs-on: depot-ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
           cache: false
@@ -32,9 +32,16 @@ jobs:
       # runner. Cheap and early: a formatting slip fails in seconds instead of after the full compile.
       - name: Check formatting
         run: scripts/format.sh --check
+      # The generated autocorrect table must stay byte-identical to what the generator emits for
+      # the current syllable list; a stale table silently drops or adds correction keys. Same
+      # reasoning as Check formatting: no compiler or data needed, so it runs here. The path is
+      # relative to this repo root, like Check formatting above — the workflows in this repo run
+      # in its own checkout, not in a parent tree that happens to have a msime-windows/ directory.
+      - name: Check autocorrect table
+        run: python3 server/scripts/generate_quanpin_autocorrect.py --check
   dependencies:
     name: Dependency review
-    runs-on: ubuntu-24.04
+    runs-on: depot-ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,7 +50,7 @@ jobs:
       # This job must not skip. It is one of the required status checks on main and develop, and a required check that reports "skipped" blocks a merge instead of passing it. Guarding it on the pull_request event left the release pull request unmergeable by its own automation: ci.yml ignores that pull request by path and the release workflow dispatches ci.yml on the release branch instead, so this job saw workflow_dispatch and skipped, and land-release-pr.sh got "the base branch policy prohibits the merge" after everything else came back green.
       #
       # A pull_request event supplies both refs on its own. Every other trigger has to be told what to compare, and comparing the default branch against the checked-out commit is the same question the pull request asks.
-      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v4
         with:
           fail-on-severity: high
           base-ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.repository.default_branch }}

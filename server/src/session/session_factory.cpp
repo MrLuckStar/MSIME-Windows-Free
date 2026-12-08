@@ -2,8 +2,12 @@
 
 #include "config/ime_config.h"
 #include "engine_input_session.h"
-#include "MetasequoiaImeEngine/shuangpin/shuangpin_profile.h"
+#include "engine/shuangpin/shuangpin_profile.h"
+#include "engine/user_dictionary/user_dictionary_journal.h"
+#include "utils/common_utils.h"
 #include <algorithm>
+#include <ctime>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -32,6 +36,8 @@ std::string ResolveEffectiveBackend(std::string configured_backend, SchemeType s
             return "engine-wubi";
         case SchemeType::JapaneseRomaji:
             return "engine-japanese-romaji";
+        case SchemeType::Zhuyin:
+            return "engine-zhuyin";
         default:
             throw std::runtime_error("Unknown input scheme.");
         }
@@ -43,6 +49,17 @@ std::string ResolveEffectiveBackend(std::string configured_backend, SchemeType s
 
 std::shared_ptr<IInputSession> CreateInputSessionFromConfig()
 {
+    // The dictionary writer commits learned weights into msime.db while this
+    // session queries it on the key thread; in WAL mode those queries no longer
+    // wait for the commit. An installer upgrade ships a fresh rollback-mode file,
+    // so this runs at every session creation, not once.
+    (void)user_dictionary::enable_write_ahead_log(CommonUtils::get_ime_data_path() + "\\msime.db");
+    static std::once_flag expire_once;
+    std::call_once(expire_once, [] {
+        (void)user_dictionary::expire_temporary_pinyin_words(CommonUtils::get_ime_data_path() + "\\msime.db",
+                                                             user_dictionary::default_user_db_path(),
+                                                             static_cast<std::int64_t>(std::time(nullptr)));
+    });
     const std::string backend = DescribeEffectiveInputSessionBackendFromConfig();
     const ShuangpinProfile &shuangpin_profile = GetShuangpinProfile(GetConfiguredShuangpinSchema());
     if (backend == "engine-shuangpin")
@@ -60,6 +77,10 @@ std::shared_ptr<IInputSession> CreateInputSessionFromConfig()
     if (backend == "engine-japanese-romaji")
     {
         return std::make_shared<EngineInputSession>(SchemeType::JapaneseRomaji);
+    }
+    if (backend == "engine-zhuyin")
+    {
+        return std::make_shared<EngineInputSession>(SchemeType::Zhuyin);
     }
 
     throw std::runtime_error("Unsupported effective input session backend: " + backend);

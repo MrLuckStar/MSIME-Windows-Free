@@ -11,4 +11,15 @@
 *.dat binary
 *.ico binary
 *.mp3 binary
+*.onnx binary
 *.png binary
+# Skin images, animated ones included (schema 2 skins accept APNG, GIF and WebP).
+*.apng binary
+*.gif binary
+*.webp binary
+
+# The vendored Google Pinyin dictionary sources are UTF-16 and carry a .txt suffix. The heuristic
+# does classify them today, on the NUL bytes UTF-16 puts in every ASCII character, but they are
+# declared for the same reason user_dict.dat is: sampling the head is not a guarantee, and a .txt
+# that silently normalizes to LF is a corrupt dictionary rather than a formatting change.
+engine/googlepinyinime-rev/data/*utf16*.txt binary

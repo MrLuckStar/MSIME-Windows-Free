@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "MetasequoiaImeEngine/contracts/windows_ipc.h"
+#include "engine/contracts/windows_ipc.h"
 
 namespace FanyImeIpc
 {
@@ -45,6 +45,7 @@ inline HANDLE hToTsfPipe = INVALID_HANDLE_VALUE;
 inline HANDLE hToTsfWorkerThreadPipe = INVALID_HANDLE_VALUE;
 inline HANDLE hAuxPipe = INVALID_HANDLE_VALUE;
 inline HANDLE hTsfDiagnosticPipe = INVALID_HANDLE_VALUE;
+inline HANDLE hVoiceControlPipe = INVALID_HANDLE_VALUE;
 inline bool mainConnected = false;
 inline HANDLE mainPipeThread = NULL;
 inline bool toTsfConnected = false;
@@ -95,6 +96,9 @@ int CloseNamedPipe();
 HANDLE CreateMainNamedPipeInstance();
 HANDLE CreateAuxNamedPipeInstance();
 HANDLE CreateTsfDiagnosticNamedPipeInstance();
+// Session-suffixed statistics channel; the TSF DLL is the only client.
+HANDLE CreateStatsNamedPipeInstance();
+HANDLE CreateVoiceControlNamedPipeInstance();
 HANDLE CreateToTsfNamedPipeInstance();
 HANDLE CreateToTsfWorkerThreadNamedPipeInstance();
 int OpenToTsfNamedPipe();
@@ -118,6 +122,23 @@ int ReadDataFromSharedMemory(UINT read_flag);
 int ReadDataFromNamedPipe(UINT read_flag);
 uint64_t RegisterMainPipeClient(uint64_t client_id, HANDLE pipe);
 uint64_t RegisterToTsfPipeClient(uint64_t client_id, HANDLE pipe);
+// True only when this main-pipe client's versioned hello advertised the
+// optional CompositionRestore capability. Server-to-client replies that older
+// DLLs would reject must be gated on it.
+bool ClientNegotiatedCompositionRestore(uint64_t client_id);
+// True only for a versioned client that advertised CaretStateIndicator, i.e.
+// its character-set shortcut KeyEvent carries a caret anchor in point[].
+bool ClientNegotiatedCaretStateIndicator(uint64_t client_id);
+// Only clients that advertised the dedicated cycle reply can receive it.
+bool ClientNegotiatedTrilingualCycle(uint64_t client_id);
+bool ClientNegotiatedInputStateShortcuts(uint64_t client_id);
+bool ClientNegotiatedTemporaryJapanese(uint64_t client_id);
+// Whether the client handles the CancelComposition worker opcode (FanyImeProtocol::ServerCompositionCancel).
+bool ClientNegotiatedServerCompositionCancel(uint64_t client_id);
+// Records a FocusFieldState from this client's current Main registration. Only
+// a versioned client that negotiated FocusFieldAttestation is recorded.
+void RecordPipeClientFocusField(uint64_t client_id, uint64_t main_registration_id, uint64_t focus_token,
+                                uint32_t serial, bool editable);
 uint64_t RegisterToTsfWorkerThreadPipeClient(uint64_t client_id, HANDLE pipe);
 uint64_t BeginPipeClientHandler(HANDLE pipe);
 void EndPipeClientHandler(uint64_t handler_id);
@@ -127,6 +148,11 @@ struct PipeClientActivation
     uint64_t epoch = 0;
     bool changed = false;
     uint64_t focus_token = 0;
+    // The client's last FocusFieldState (FanyImeProtocol::FocusFieldAttestation),
+    // filled by GetActivePipeClient only when it was reported for focus_token.
+    bool focus_field_known = false;
+    bool focus_field_editable = false;
+    uint32_t focus_field_serial = 0;
 };
 
 struct PipeClientUnregisterResult
@@ -138,15 +164,29 @@ struct PipeClientUnregisterResult
 PipeClientUnregisterResult UnregisterPipeClientHandle(uint64_t client_id, UINT pipe_role, HANDLE pipe,
                                                       uint64_t registration_id);
 bool IsPipeClientRegistrationCurrent(uint64_t client_id, UINT pipe_role, uint64_t registration_id);
+bool ClientNegotiatedVoiceInsertReceipt(uint64_t client_id);
 PipeClientActivation ActivatePipeClient(uint64_t client_id, uint64_t main_registration_id,
                                         bool wait_for_reverse_pipe = false, uint64_t focus_token = 0,
                                         bool update_focus_token = false);
 uint64_t DeactivatePipeClient(uint64_t client_id, uint64_t main_registration_id);
 uint64_t DeactivatePipeClientByFocusToken(uint64_t client_id, uint64_t focus_token);
 uint64_t ResolvePipeClientTerminalDeactivationEpoch(uint64_t client_id, uint64_t transition_epoch = 0);
+// Terminal deactivation from a client that does not own routing, accepted only
+// because it comes from the user's foreground thread. See the call site.
+uint64_t DeactivatePipeRouteForForegroundClient(uint64_t client_id, uint64_t main_registration_id);
 PipeClientActivation GetActivePipeClient();
 bool IsActivePipeClient(uint64_t client_id, uint64_t activation_epoch = 0);
 bool IsPipeActivationCurrent(uint64_t client_id, uint64_t activation_epoch);
+// Whether the focused window's input thread belongs to a TSF client that is still
+// connected. This is the usable "the window being looked at runs this IME"
+// question: ownership (the active client) cannot answer it, because a route-only
+// suspension clears the active client on every focus change inside a host while
+// the TIP stays loaded and keeps its pipes.
+bool IsForegroundInputThreadConnectedPipeClient();
+// Whether this one client owns the focused window's input thread: its thread, or
+// the thread owning that window's keyboard focus (a child window on an attached
+// input queue). Shared with the pipe routing checks.
+bool PipeClientOwnsForegroundInput(uint64_t client_id);
 void ShutdownPipeClients();
 bool SendToTsfClientViaNamedpipe(uint64_t client_id, uint64_t activation_epoch, UINT msg_type, uint64_t request_id,
                                  const std::wstring &pipeData);
@@ -161,7 +201,14 @@ void SendToTsfViaNamedpipe(UINT msg_type, const std::wstring &pipeData);
 void SendToTsfWorkerThreadViaNamedpipe(UINT msg_type, const std::wstring &pipeData);
 // Config-style notifications must reach every connected TIP, not only the
 // currently focused client (settings UI often steals activation).
-void BroadcastToTsfWorkerThreadViaNamedpipe(UINT msg_type, const std::wstring &pipeData);
+void BroadcastToTsfWorkerThreadViaNamedpipe(UINT msg_type, const std::wstring &pipeData,
+                                            uint64_t excluded_client_id = 0);
+// Sends active language and scheme-dependent key policies without reloading a session.
+void BroadcastConfiguredInputModeState(uint64_t excluded_input_mode_client_id = 0);
+// TrilingualCycleChanged goes only to clients that negotiated TrilingualCycle.
+// A non-zero activation_epoch also requires that activation to be current.
+bool SendTrilingualCycleState(uint64_t client_id, uint64_t activation_epoch = 0);
+void BroadcastTrilingualCycleState();
 
 namespace Global
 {

@@ -1,4 +1,10 @@
 #include "ai_assistant.h"
+#include "ai_assistant_cache.h"
+#include "ai_assistant_cache_key.h"
+#include "ai_assistant_reply.h"
+#include "ai_assistant_request.h"
+#include "chat_completions.h"
+#include "jev_client.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
@@ -8,12 +14,16 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <spdlog/spdlog.h>
 #include <thread>
-#include <unordered_map>
 
 namespace
 {
 constexpr auto kIdleDelay = std::chrono::milliseconds(650);
+auto IdleDelay(const AiAssistant::Request &request)
+{
+    return request.config.provider == "jev" ? std::chrono::milliseconds(200) : kIdleDelay;
+}
 std::mutex g_mutex;
 std::condition_variable g_cv;
 std::thread g_worker;
@@ -22,112 +32,79 @@ std::atomic<uint64_t> g_generation{0};
 AiAssistant::Request g_latest;
 std::chrono::steady_clock::time_point g_last_input;
 AiAssistant::ApplyCallback g_callback;
-std::unordered_map<std::string, std::string> g_candidate_cache;
+AiAssistant::detail::SuggestionCache g_candidate_cache;
+#if defined(MSIME_AI_ASSISTANT_TEST)
+// Tests set this hook before Start and clear it after Stop.
+std::function<void(const std::string &)> g_after_fetch_hook;
+#endif
 
-std::string BuildCacheKey(const AiAssistant::Request &request)
-{
-    nlohmann::json segments = request.pinyin_segments;
-    return request.config.provider + "\n" + request.config.endpoint + "\n" + request.config.model + "\n" +
-           segments.dump();
-}
-
-size_t WriteResponse(char *data, size_t size, size_t count, void *user)
-{
-    static_cast<std::string *>(user)->append(data, size * count);
-    return size * count;
-}
-
-std::string Fetch(const AiAssistant::Request &request, uint64_t generation)
+std::string Fetch(const AiAssistant::Request &request, uint64_t generation, Jev::Client &jev_client)
 {
     const auto &config = request.config;
-    if (!config.enabled || config.token.empty() || config.endpoint.empty() || config.model.empty() ||
-        request.pinyin_segments.empty() || g_generation.load() != generation)
+    const std::string token = AiAssistant::RequestToken(config.provider, config.token);
+    // 自建或转发的选择器可以不要 Key（如 OpenCode Zen 的免费模型），Jev 的 Token 交给 Jev::Client 判断；
+    // Ollama 这类本机服务本来就不鉴权，自定义接口的 Token 可选，ProviderRequiresToken 直接放行。
+    const bool token_missing =
+        token.empty() && config.provider != "jev" && AiAssistant::ProviderRequiresToken(config.provider);
+    if (!config.enabled || token_missing || config.endpoint.empty() || config.model.empty() ||
+        request.pinyin_segments.empty() || !g_running || g_generation.load() != generation)
     {
         (void)0;
         return {};
     }
 
-    nlohmann::json input = {{"segmented_pinyin", request.pinyin_segments},
-                            {"context", request.context},
-                            {"candidate_limit", config.candidate_limit}};
-    nlohmann::json body = {
-        {"model", config.model},
-        {"stream", false},
-        {"temperature", 0.2},
-        {"max_tokens", 512},
-        {"response_format", {{"type", "json_object"}}},
-        {"messages",
-         {{{"role", "system"}, {"content", config.prompt}}, {{"role", "user"}, {"content", input.dump()}}}}};
-    if (config.provider == "deepseek")
+    if (config.provider == "jev")
     {
-        // DeepSeek thinking can add hundreds of reasoning tokens and noticeably delay
-        // an IME suggestion. Keep custom OpenAI-compatible providers untouched.
-        body["thinking"] = {{"type", "disabled"}};
-    }
-
-    // Deliberately exclude API token and system prompt from logs.
-    (void)0;
-
-    CURL *curl = curl_easy_init();
-    if (!curl)
-        return {};
-    std::string response;
-    const std::string authorization = "Authorization: Bearer " + config.token;
-    curl_slist *headers = nullptr;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = curl_slist_append(headers, authorization.c_str());
-    const std::string payload = body.dump();
-    curl_easy_setopt(curl, CURLOPT_URL, config.endpoint.c_str());
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(payload.size()));
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteResponse);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 2500L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 8000L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    const CURLcode result = curl_easy_perform(curl);
-    long status = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    (void)0;
-    if (result != CURLE_OK || status < 200 || status >= 300)
-    {
-        (void)0;
-        return {};
-    }
-    if (g_generation.load() != generation)
-    {
-        (void)0;
-        return {};
-    }
-
-    try
-    {
-        const auto outer = nlohmann::json::parse(response);
-        const std::string content = outer.at("choices").at(0).at("message").at("content").get<std::string>();
-        const auto result_json = nlohmann::json::parse(content);
-        const auto &candidates = result_json.at("candidates");
-        if (!candidates.is_array() || candidates.empty())
+        // A single candidate leaves nothing to choose; skip sending the context off-device.
+        if (request.candidates.size() < 2)
+            return {};
+        try
         {
-            (void)0;
+            const auto body =
+                Jev::BuildRequest(config.model, request.context, request.pinyin_segments, request.candidates);
+            const auto response = jev_client.Fetch(config.endpoint, config.token, body.dump(), [generation] {
+                return !g_running || g_generation.load() != generation;
+            });
+            if (!g_running || g_generation.load() != generation)
+                return {};
+            return response ? Jev::ParseChoice(*response, request.candidates) : std::string{};
+        }
+        catch (const std::exception &)
+        {
             return {};
         }
-        const std::string candidate = candidates.at(0).value("text", std::string{});
-        (void)0;
-        return candidate;
     }
-    catch (const std::exception &error)
+    const nlohmann::json body = AiAssistant::detail::BuildRequestBody(request);
+    const auto fetched = ChatCompletions::FetchContent(
+        config.endpoint, token, body.dump(), AiAssistant::detail::RequestTimeoutMs(config),
+        [generation] { return !g_running || g_generation.load() != generation; });
+    if (!g_running || g_generation.load() != generation || fetched.failure == ChatCompletions::Failure::Cancelled)
+        return {};
+    if (!fetched.content)
     {
-        (void)0;
+        // 联想失败不弹窗，但一定要留下可查的日志：以前这里什么都不记，用户反馈「不出候选」时
+        // 只能靠抓包猜。内容里不含 Token 和请求体。
+        spdlog::warn("AI 联想请求失败 model={} endpoint={} {}", config.model, config.endpoint,
+                     ChatCompletions::DescribeFailure(fetched.failure, fetched.detail));
         return {};
     }
+
+    auto reply = AiAssistant::detail::ParseSuggestion(*fetched.content);
+    if (reply.candidate.empty())
+    {
+        // 回复格式不对和网络失败是两回事，前者要改提示词或换模型，后者要查地址和网络。
+        spdlog::warn("AI 联想回复无法解析 model={} {}", config.model, AiAssistant::detail::DescribeReplyFailure(reply));
+        return {};
+    }
+    if (!g_running || g_generation.load() != generation)
+        return {};
+    return reply.candidate;
 }
 
-void WorkerLoop()
+// observed 从 Start 时的代数开始：上一轮 Stop 之前留下的输入不属于这个 Worker。
+void WorkerLoop(uint64_t observed)
 {
-    uint64_t observed = g_generation.load();
+    Jev::Client jev_client;
     while (g_running)
     {
         std::unique_lock lock(g_mutex);
@@ -136,18 +113,17 @@ void WorkerLoop()
             break;
         observed = g_generation.load();
         auto request = g_latest;
-        const auto cached = g_candidate_cache.find(BuildCacheKey(request));
-        if (!request.identity.empty() && cached != g_candidate_cache.end())
+        const auto cached = g_candidate_cache.Find(AiAssistant::detail::BuildSuggestionCacheKey(request));
+        if (!request.identity.empty() && cached.has_value())
         {
-            const std::string candidate = cached->second;
             const uint64_t cached_generation = observed;
             lock.unlock();
             (void)0;
             if (g_running && g_generation.load() == cached_generation && g_callback)
-                g_callback(candidate, request.identity, cached_generation);
+                g_callback(*cached, request.identity, cached_generation);
             continue;
         }
-        auto target = g_last_input + kIdleDelay;
+        auto target = g_last_input + IdleDelay(request);
         while (g_running &&
                g_cv.wait_until(lock, target, [&] { return !g_running || g_generation.load() != observed; }))
         {
@@ -155,17 +131,24 @@ void WorkerLoop()
                 return;
             observed = g_generation.load();
             request = g_latest;
-            target = g_last_input + kIdleDelay;
+            target = g_last_input + IdleDelay(request);
         }
         lock.unlock();
         if (request.identity.empty())
             continue;
-        const std::string candidate = Fetch(request, observed);
-        if (!candidate.empty() && g_generation.load() == observed && g_callback)
+        const std::string candidate = Fetch(request, observed, jev_client);
+#if defined(MSIME_AI_ASSISTANT_TEST)
+        if (g_after_fetch_hook)
+            g_after_fetch_hook(candidate);
+#endif
+        if (!candidate.empty() && g_callback)
         {
             {
+                // 过期的结果不进缓存。回调之后代数仍可能变化，消费方按 observed 自行过滤。
                 std::lock_guard cache_lock(g_mutex);
-                g_candidate_cache[BuildCacheKey(request)] = candidate;
+                if (!g_running || g_generation.load() != observed)
+                    continue;
+                g_candidate_cache.Store(AiAssistant::detail::BuildSuggestionCacheKey(request), candidate);
             }
             (void)0;
             g_callback(candidate, request.identity, observed);
@@ -183,7 +166,7 @@ void Start(ApplyCallback callback)
     curl_global_init(CURL_GLOBAL_DEFAULT);
     g_callback = std::move(callback);
     g_running = true;
-    g_worker = std::thread(WorkerLoop);
+    g_worker = std::thread(WorkerLoop, g_generation.load());
 }
 void Stop()
 {
@@ -195,7 +178,8 @@ void Stop()
         g_worker.join();
     {
         std::lock_guard lock(g_mutex);
-        g_candidate_cache.clear();
+        g_latest = {};
+        g_candidate_cache.Clear();
     }
     curl_global_cleanup();
 }
@@ -214,4 +198,13 @@ void Clear()
 {
     OnInputChanged({});
 }
+#if defined(MSIME_AI_ASSISTANT_TEST)
+namespace testing
+{
+void SetAfterFetchHook(std::function<void(const std::string &)> hook)
+{
+    g_after_fetch_hook = std::move(hook);
+}
+} // namespace testing
+#endif
 } // namespace AiAssistant

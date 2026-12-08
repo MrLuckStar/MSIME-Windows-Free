@@ -6,6 +6,7 @@
 #include "MetasequoiaIMEBaseStructure.h"
 #include "Compartment.h"
 #include "define.h"
+#include <vector>
 
 class CCompositionProcessorEngine
 {
@@ -44,16 +45,53 @@ class CCompositionProcessorEngine
                                              _Out_opt_ _KEYSTROKE_STATE *pKeyState);
 
     BOOL AddVirtualKey(WCHAR wch);
+    // 句中辅助码或双拼末尾辅助码（间接）的触发键（反引号、分号，按 Server 发来的设置）在 buffer 的 caret 处
+    // 是不是编码键，规则见 engine/contracts/mid_sentence_helpcode.h。分号先让给 ing 韵母。
+    static bool IsMidSentenceHelpcodeTriggerKey(UINT uCode, WCHAR wch, _In_reads_opt_(length) const WCHAR *buffer,
+                                                DWORD_PTR length, DWORD_PTR caret);
+    // 双拼直接辅助码开着时额外收的编码键：四码后的 /，以及不看奇偶的 ; 韵母。规则见
+    // engine/contracts/direct_helpcode.h。
+    static bool IsDirectHelpcodeInputKey(UINT uCode, WCHAR wch, _In_reads_opt_(length) const WCHAR *buffer,
+                                         DWORD_PTR length, DWORD_PTR caret);
+    // 直接辅助码下用引导键进入末尾辅助码时交给 Server 改写输入串的键（FUNCTION_SERVER_COMPOSITION_REWRITE）：输入
+    // 末尾形状合适的引导键（反引号、分号），以及删掉它留下的末尾段开头的退格。规则见
+    // engine/contracts/direct_helpcode.h。
+    static bool IsDirectHelpcodeEndTriggerRewriteKey(UINT uCode, WCHAR wch, _In_reads_opt_(length) const WCHAR *buffer,
+                                                     DWORD_PTR length, DWORD_PTR caret);
+    // Shift+T 指定日期时间收的编码键：buffer 以 T 开头、插入后还能接成某种日期时间形状的数字、/ 和 :。
+    // 规则见 engine/contracts/date_time_input.h。接不上的数字仍是选词键，Shift+数字始终选词。
+    static bool IsDateTimeInputKey(UINT uCode, WCHAR wch, _In_reads_opt_(length) const WCHAR *buffer, DWORD_PTR length,
+                                   DWORD_PTR caret);
+    // V 模式（数字转中文、算式计算）收的编码键：V 后面的数字和 . + - * / ( )。规则见
+    // engine/contracts/v_mode_input.h，前缀由 Server 的 VModeChanged 决定。
+    static bool IsVModeInputKey(WCHAR wch, _In_reads_opt_(length) const WCHAR *buffer, DWORD_PTR length,
+                                DWORD_PTR caret);
+    // V 模式里字母是选词键，a 是第一个候选。规则与 Server 同一条（engine/contracts/v_mode_input.h），
+    // 这里只用来把键归到 SELECT_BY_NUMBER，选哪个由 Server 回。
+    static bool IsVModeSelectionLetterKey(UINT uCode, _In_reads_opt_(length) const WCHAR *buffer, DWORD_PTR length);
+    // 当句中辅助码触发键的分号在缓冲里记成反引号，当末尾辅助码（间接）触发键的反引号、分号记成 kEndMarker
+    // （与 Server 的 raw 一致），其余字符原样返回。
+    static WCHAR NormalizeMidSentenceHelpcodeTrigger(WCHAR wch, _In_reads_opt_(length) const WCHAR *buffer,
+                                                     DWORD_PTR length, DWORD_PTR caret);
+    WCHAR NormalizeMidSentenceHelpcodeTrigger(WCHAR wch) const
+    {
+        return NormalizeMidSentenceHelpcodeTrigger(wch, _keystrokeBuffer.Get(), _keystrokeBuffer.GetLength(),
+                                                   _caretPosition);
+    }
     void RemoveVirtualKey(DWORD_PTR dwIndex);
     BOOL RemoveVirtualKeyBeforeCaret();
     BOOL RemoveVirtualKeyAtCaret();
     void PurgeVirtualKey();
     BOOL MoveCaret(int offset);
+    // Home / End: the start honors the temporary-Japanese R prefix, like MoveCaret.
+    void MoveCaretToEdge(bool toEnd);
     DWORD_PTR GetCaretPosition() const
     {
         return _caretPosition;
     }
-    void SetRenderedPreedit(std::wstring preedit, size_t prefixLength);
+    // caretMap 是 Server 随预编辑带来的光标映射（engine/contracts/preedit_caret_map.h），为空或与
+    // 按键缓冲长度对不上时按字母个数映射。
+    void SetRenderedPreedit(std::wstring preedit, size_t prefixLength, std::vector<size_t> caretMap = {});
     DWORD_PTR GetRenderedCaretPosition() const;
 
     DWORD_PTR GetVirtualKeyLength()
@@ -65,8 +103,6 @@ class CCompositionProcessorEngine
         return _keystrokeBuffer;
     };
     WCHAR GetVirtualKey(DWORD_PTR dwIndex);
-    // Shift+U unicode input: composition buffer starts with 'U'.
-    BOOL IsUnicodeModeComposition() const;
 
     void GetReadingStrings(                                          //
         _Inout_ CMetasequoiaImeArray<CStringRange> *pReadingStrings, //
@@ -87,12 +123,25 @@ class CCompositionProcessorEngine
     // Toggle IME Mode
     void ToggleIMEMode(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId);
     void SetIMEMode(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId, BOOL bOpen);
+    // Cycle replies require confirmed compartment state before the FIFO advances.
+    HRESULT SetIMEModeForLanguageCycle(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId, BOOL bOpen);
     BOOL CCompositionProcessorEngine::GetIMEMode(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId);
     // Apply CN/EN compartment change deferred until after composition commit.
     // Closing KEYBOARD_OPENCLOSE before EndComposition makes CUAS/Win32 EDIT
     // finalize the same preedit twice (Chrome/TSF-only hosts are unaffected).
     void ApplyPendingImeModeAfterCompositionCommit(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId);
     void SetPunctuationMode(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId, BOOL bOpen);
+    // Re-applies the mode-following punctuation after a Caps Lock edge. Repeated
+    // reports of the same edge are ignored so they cannot undo a manual toggle.
+    void SyncPunctuationWithCapsLock(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId, bool capsLockEnabled);
+    // Same for the Server's English-candidates mode (Ctrl+Shift+E): English punctuation while it is on.
+    // Only an edge re-syncs, so a manual toggle inside the mode survives repeated policy reports.
+    void SyncPunctuationWithEnglishCandidates(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId,
+                                              bool englishCandidates);
+    bool EnglishCandidatesPunctuationApplied() const
+    {
+        return _englishCandidatesPunctuationApplied;
+    }
     BOOL GetPunctuationMode(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId);
     void SetDoubleSingleByteMode(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId, BOOL bOpen);
     BOOL GetDoubleSingleByteMode(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId);
@@ -104,6 +153,16 @@ class CCompositionProcessorEngine
     // keep ',' '.' ':' as ASCII instead of mapping to Chinese punctuation.
     static BOOL IsSmartAsciiPunctuationKey(WCHAR wch);
     std::wstring ResolvePunctuation(WCHAR wch, WCHAR precedingChar);
+    // Reversible smart punctuation mapping (Chinese form -> ASCII form). Each
+    // symbol on its own maps; an auto-completed pair never arms the conversion.
+    static bool IsSmartPunctuationChinese(WCHAR ch);
+    static WCHAR GetSmartPunctuationAscii(WCHAR chinese);
+    // Paired-punctuation auto-close emits both halves of a nest pair on the
+    // opening key, so the closing key never reaches GetPunctuation to decrement
+    // the depth. Undo the opening's increment here to keep the completed pair
+    // net-zero; otherwise every auto-closed 《》 leaves the depth at 1 and the
+    // next opening resolves to the inner 〈.
+    void BalanceNestPairAfterAutoClose(WCHAR openingCode);
 
     BOOL IsDoubleSingleByte(WCHAR wch);
     BOOL IsWildcard()
@@ -155,8 +214,11 @@ class CCompositionProcessorEngine
 
   private:
     void InitKeyStrokeTable();
+    // registerOnLanguageBar == FALSE keeps the button object alive for teardown symmetry but never adds it
+    // to the taskbar language bar, so it is not shown. Mode/punctuation switching runs through the
+    // compartments, not the buttons, so hiding them does not affect input.
     BOOL InitLanguageBar(_In_ CLangBarItemButton *pLanguageBar, _In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId,
-                         REFGUID guidCompartment);
+                         REFGUID guidCompartment, bool registerOnLanguageBar);
 
     struct _KEYSTROKE;
     BOOL IsVirtualKeyKeystrokeComposition(UINT uCode, _Out_opt_ _KEYSTROKE_STATE *pKeyState,
@@ -191,6 +253,10 @@ class CCompositionProcessorEngine
     void SyncPunctuationWithImeMode(_In_ ITfThreadMgr *pThreadMgr, TfClientId tfClientId, BOOL isOpen);
     void CommitCompositionOnExternalKeyboardClose();
     void ReleaseConfiguredImeModeDefense();
+    // Requests the transient caret badge for a user action. Never call it for
+    // programmatic compartment writes. trigger is a FanyImeCaretStateTrigger;
+    // for anything but UserToggle the caller supplies the Caps Lock snapshot.
+    void SendCaretStateSwitchEvent(UINT eventType, bool enabled, UINT trigger = 0, bool capsLockEnabled = false);
 
   private:
     struct _KEYSTROKE
@@ -212,6 +278,7 @@ class CCompositionProcessorEngine
     DWORD_PTR _caretPosition = 0;
     std::wstring _renderedPreedit;
     size_t _renderedPreeditPrefixLength = 0;
+    std::vector<size_t> _renderedPreeditCaretMap;
 
     BOOL _hasWildcardIncludedInKeystrokeBuffer;
 
@@ -266,6 +333,11 @@ class CCompositionProcessorEngine
     CMetasequoiaIME *_pTextService;
     BOOL _keyboardOpen;
     BOOL _keyboardOpenKnown;
+    // The Caps Lock state punctuation was last synced for.
+    bool _capsLockPunctuationKnown = false;
+    bool _capsLockPunctuationApplied = false;
+    // The English-candidates state punctuation was last synced for. Starts off, like the mode itself.
+    bool _englishCandidatesPunctuationApplied = false;
     BOOL _suppressKeyboardCloseCommit;
     // After Activate applies input.default_ime_mode, Chromium (and Electron)
     // often rewrites TF_CONVERSIONMODE_* (NATIVE / SYMBOL / FULLSHAPE) while
@@ -277,11 +349,14 @@ class CCompositionProcessorEngine
     BOOL _hasPendingImeModeAfterCompositionCommit;
     BOOL _pendingImeModeAfterCompositionCommit;
 
-    // Configuration data
-    BOOL _isWildcard : 1;
-    BOOL _isDisableWildcardAtFirst : 1;
-    BOOL _isKeystrokeSort : 1;
-    BOOL _isComLessMode : 1;
+    // Configuration data.
+    // Not bit-fields: BOOL is a signed int, so a one-bit field holds only -1 and 0 and every
+    // `= TRUE` here stored -1 (C4463). Nothing compares these against TRUE today, but a
+    // getter that returns -1 for "true" is a trap, and four ints cost nothing.
+    BOOL _isWildcard;
+    BOOL _isDisableWildcardAtFirst;
+    BOOL _isKeystrokeSort;
+    BOOL _isComLessMode;
     CCandidateRange _candidateListIndexRange;
     UINT _candidateListPhraseModifier;
     UINT _candidateWndWidth;

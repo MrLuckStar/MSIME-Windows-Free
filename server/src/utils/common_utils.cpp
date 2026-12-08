@@ -4,11 +4,6 @@
 
 using namespace std;
 
-void ShowErrorMessage(HWND hWnd, const std::wstring &message)
-{
-    MessageBox(hWnd, message.c_str(), L"Error", MB_OK);
-}
-
 std::string wstring_to_string(const std::wstring &wstr)
 {
     return boost::locale::conv::utf_to_utf<std::string::value_type>(wstr);
@@ -22,8 +17,6 @@ std::wstring string_to_wstring(const std::string &str)
 void SendUnicode(const wchar_t data)
 {
     INPUT input[4];
-    HWND current_hwnd = GetForegroundWindow();
-    // SetFocus(current_hwnd);
 
     input[0].type = INPUT_KEYBOARD;
     input[0].ki.wVk = 0;

@@ -17,17 +17,23 @@
 #include <utility>
 #include <vector>
 #include "ipc.h"
-#include "MetasequoiaImeEngine/contracts/ipc_negotiation.h"
+#include "engine/contracts/ipc_negotiation.h"
 #include "ipc/active_client_state.h"
 #include "ipc/event_listener.h"
 #include "ipc/outbound_session_state.h"
 #include "ipc/pipe_write_policy.h"
 #include "ipc/terminal_deactivation_policy.h"
+#include "statistics/stats_pipe.h"
 #include "utils/common_utils.h"
+#include "config/ime_config.h"
 #include "fmt/xchar.h"
 
-#define FANY_IPC_LOG_RAW(message) ((void)0)
-#define FANY_IPC_LOGF(...) ((void)0)
+// IPC logging is compiled out. The macros still have to *mention* their arguments, otherwise every
+// parameter of the log helpers below is unreferenced (C4100). sizeof keeps the arguments in an
+// unevaluated context, so nothing is computed and no side effect runs — only the name is used.
+template <typename... Args> int FanyIpcDiscardLogArgs(const Args &...);
+#define FANY_IPC_LOG_RAW(message) ((void)sizeof(FanyIpcDiscardLogArgs(message)))
+#define FANY_IPC_LOGF(...) ((void)sizeof(FanyIpcDiscardLogArgs(__VA_ARGS__)))
 
 static HANDLE hMapFile = nullptr;
 static void *pBuf;
@@ -159,6 +165,10 @@ struct PipeClientSession
     uint64_t focus_token = 0;
     uint64_t inactive_focus_token = 0;
     FanyImeIpc::OutboundSessionState outbound_state;
+    // Last FocusFieldState; valid only while focus_field_token == focus_token.
+    uint64_t focus_field_token = 0;
+    uint32_t focus_field_serial = 0;
+    bool focus_field_editable = false;
 };
 
 std::mutex g_pipe_clients_mutex;
@@ -412,7 +422,12 @@ int InitIpc()
 
 HANDLE CreateMainNamedPipeInstance()
 {
-    return CreateNamedPipeInstance(FANY_IME_NAMED_PIPE, BUFFER_SIZE, BUFFER_SIZE);
+    // The TSF side writes Main with PIPE_NOWAIT, so a burst that outruns this
+    // quota is refused and tears the session down. Hosts such as WeChat fire a
+    // dozen layout changes per key; 4 KiB held only 13 frames.
+    constexpr DWORD kMainPipeInboundFrames = 128;
+    return CreateNamedPipeInstance(FANY_IME_NAMED_PIPE, BUFFER_SIZE,
+                                   static_cast<DWORD>(sizeof(FanyImeNamedpipeData) * kMainPipeInboundFrames));
 }
 
 HANDLE CreateAuxNamedPipeInstance()
@@ -424,6 +439,19 @@ HANDLE CreateTsfDiagnosticNamedPipeInstance()
 {
     return CreateNamedPipeInstance(FANY_IME_TSF_DIAGNOSTIC_NAMED_PIPE, 128,
                                    static_cast<DWORD>(FANY_IME_TSF_DIAGNOSTIC_MAX_FRAME_BYTES));
+}
+
+HANDLE CreateStatsNamedPipeInstance()
+{
+    // The name carries the session id, so fast user switching and RDP sessions
+    // get separate listeners instead of racing for one machine-global name.
+    const std::wstring pipe_name = MsimeStats::BuildStatsPipeName(MsimeStats::CurrentStatsSessionId());
+    return CreateNamedPipeInstance(pipe_name.c_str(), 128, static_cast<DWORD>(FANY_IME_STATS_MAX_FRAME_BYTES));
+}
+
+HANDLE CreateVoiceControlNamedPipeInstance()
+{
+    return CreateNamedPipeInstance(FANY_IME_VOICE_CONTROL_NAMED_PIPE, 512, 512);
 }
 
 HANDLE CreateToTsfNamedPipeInstance()
@@ -460,6 +488,7 @@ int InitNamedPipe()
     // Short-lived, batch-only TSF diagnostic transport. It is independent of
     // Aux so logging can never delay lifecycle or settings notifications.
     hTsfDiagnosticPipe = CreateTsfDiagnosticNamedPipeInstance();
+    hVoiceControlPipe = CreateVoiceControlNamedPipeInstance();
 
     // Namedpipe for passing data from this process to TSF process
     hToTsfPipe = CreateToTsfNamedPipeInstance();
@@ -618,6 +647,11 @@ int CloseNamedPipe()
         CloseHandle(hPipe);
         hPipe = INVALID_HANDLE_VALUE;
     }
+    if (hVoiceControlPipe != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(hVoiceControlPipe);
+        hVoiceControlPipe = INVALID_HANDLE_VALUE;
+    }
     return 0;
 }
 
@@ -744,6 +778,7 @@ uint64_t RegisterMainPipeClient(uint64_t client_id, HANDLE pipe)
             invalidation_epoch = g_active_client_state.deactivate(client_id);
         }
         session.focus_token = 0;
+        session.focus_field_token = 0;
         session.main_pipe = pipe;
         session.main_control_pipe = control_pipe;
         control_pipe = INVALID_HANDLE_VALUE;
@@ -775,8 +810,12 @@ bool SharedMemoryAvailable()
 
 bool NegotiateMainPipeClient(const FanyImeNamedpipeData &hello, uint64_t registration_id)
 {
-    const auto protocol =
-        FanyImeProtocol::Negotiate(hello, FanyImeProtocol::Capabilities | FanyImeProtocol::CharacterSetShortcut);
+    const auto protocol = FanyImeProtocol::Negotiate(
+        hello, FanyImeProtocol::Capabilities | FanyImeProtocol::CharacterSetShortcut |
+                   FanyImeProtocol::CompositionRestore | FanyImeProtocol::CaretStateIndicator |
+                   FanyImeProtocol::TrilingualCycle | FanyImeProtocol::InputStateShortcuts |
+                   FanyImeProtocol::TemporaryJapaneseLongVowel | FanyImeProtocol::ServerCompositionCancel |
+                   FanyImeProtocol::FocusFieldAttestation | FanyImeProtocol::VoiceInsertReceipt);
     std::lock_guard lock(g_pipe_clients_mutex);
     auto it = g_pipe_clients.find(hello.client_id);
     if (it == g_pipe_clients.end() || registration_id == 0 || it->second.main_registration_id != registration_id)
@@ -794,6 +833,85 @@ bool NegotiateMainPipeClient(const FanyImeNamedpipeData &hello, uint64_t registr
     // endpoint replacement. No activation or candidate result can precede it.
     return session.to_tsf_pipe->Write(&reply, sizeof(reply), written, error) && written == sizeof(reply) &&
            protocol.accepted;
+}
+
+bool ClientNegotiatedCompositionRestore(uint64_t client_id)
+{
+    // A legacy (unversioned) client is reported with the server's own capability
+    // set by FanyImeProtocol::Negotiate, so "legacy" has to exclude it here: an
+    // old DLL treats an unknown reply type as a transport fault, not as a frame
+    // to ignore. Only a versioned hello that advertised the bit may receive
+    // CompositionRestored.
+    std::lock_guard lock(g_pipe_clients_mutex);
+    const auto it = g_pipe_clients.find(client_id);
+    return it != g_pipe_clients.end() && !it->second.protocol.legacy &&
+           (it->second.protocol.capabilities & FanyImeProtocol::CompositionRestore) != 0;
+}
+
+bool ClientNegotiatedCaretStateIndicator(uint64_t client_id)
+{
+    // Legacy clients are excluded for the same reason as above: their key
+    // packets carry the struct-default point, not a resolved caret anchor.
+    std::lock_guard lock(g_pipe_clients_mutex);
+    const auto it = g_pipe_clients.find(client_id);
+    return it != g_pipe_clients.end() && !it->second.protocol.legacy &&
+           (it->second.protocol.capabilities & FanyImeProtocol::CaretStateIndicator) != 0;
+}
+
+bool ClientNegotiatedTrilingualCycle(uint64_t client_id)
+{
+    std::lock_guard lock(g_pipe_clients_mutex);
+    const auto it = g_pipe_clients.find(client_id);
+    return it != g_pipe_clients.end() && !it->second.protocol.legacy &&
+           (it->second.protocol.capabilities & FanyImeProtocol::TrilingualCycle) != 0;
+}
+
+bool ClientNegotiatedInputStateShortcuts(uint64_t client_id)
+{
+    std::lock_guard lock(g_pipe_clients_mutex);
+    const auto it = g_pipe_clients.find(client_id);
+    return it != g_pipe_clients.end() && !it->second.protocol.legacy &&
+           (it->second.protocol.capabilities & FanyImeProtocol::InputStateShortcuts) != 0;
+}
+
+bool ClientNegotiatedTemporaryJapanese(uint64_t client_id)
+{
+    std::lock_guard lock(g_pipe_clients_mutex);
+    const auto it = g_pipe_clients.find(client_id);
+    return it != g_pipe_clients.end() && !it->second.protocol.legacy &&
+           (it->second.protocol.capabilities & FanyImeProtocol::TemporaryJapaneseLongVowel) != 0;
+}
+
+bool ClientNegotiatedServerCompositionCancel(uint64_t client_id)
+{
+    std::lock_guard lock(g_pipe_clients_mutex);
+    const auto it = g_pipe_clients.find(client_id);
+    return it != g_pipe_clients.end() && !it->second.protocol.legacy &&
+           (it->second.protocol.capabilities & FanyImeProtocol::ServerCompositionCancel) != 0;
+}
+
+bool ClientNegotiatedVoiceInsertReceipt(uint64_t client_id)
+{
+    std::lock_guard lock(g_pipe_clients_mutex);
+    const auto it = g_pipe_clients.find(client_id);
+    return it != g_pipe_clients.end() && !it->second.protocol.legacy &&
+           (it->second.protocol.capabilities & FanyImeProtocol::VoiceInsertReceipt) != 0;
+}
+
+void RecordPipeClientFocusField(uint64_t client_id, uint64_t main_registration_id, uint64_t focus_token,
+                                uint32_t serial, bool editable)
+{
+    std::lock_guard lock(g_pipe_clients_mutex);
+    const auto it = g_pipe_clients.find(client_id);
+    if (focus_token == 0 || it == g_pipe_clients.end() || main_registration_id == 0 ||
+        it->second.main_registration_id != main_registration_id || it->second.protocol.legacy ||
+        (it->second.protocol.capabilities & FanyImeProtocol::FocusFieldAttestation) == 0)
+    {
+        return;
+    }
+    it->second.focus_field_token = focus_token;
+    it->second.focus_field_serial = serial;
+    it->second.focus_field_editable = editable;
 }
 
 uint64_t RegisterToTsfPipeClient(uint64_t client_id, HANDLE pipe)
@@ -1154,17 +1272,46 @@ uint64_t ResolvePipeClientTerminalDeactivationEpoch(uint64_t client_id, uint64_t
     return g_active_client_state.terminal_deactivation_epoch(client_id, transition_epoch);
 }
 
+uint64_t DeactivatePipeRouteForForegroundClient(uint64_t client_id, uint64_t main_registration_id)
+{
+    std::lock_guard lock(g_pipe_clients_mutex);
+    const auto it = g_pipe_clients.find(client_id);
+    if (client_id == 0 || main_registration_id == 0 || it == g_pipe_clients.end() ||
+        it->second.main_registration_id != main_registration_id)
+    {
+        return 0;
+    }
+    // The displaced owner keeps its acknowledged focus token, exactly as when
+    // another activation displaces it: its next real key may implicitly
+    // reactivate the route without a transport reset.
+    const uint64_t epoch = g_active_client_state.retire_for_terminal_deactivation(client_id);
+    if (epoch != 0 && it->second.focus_token != 0)
+    {
+        it->second.inactive_focus_token = it->second.focus_token;
+        it->second.focus_token = 0;
+    }
+    return epoch;
+}
+
 PipeClientActivation GetActivePipeClient()
 {
     std::lock_guard lock(g_pipe_clients_mutex);
     const FanyImeIpc::ActiveClientTransition snapshot = g_active_client_state.snapshot();
-    uint64_t focus_token = 0;
+    PipeClientActivation active{snapshot.client_id, snapshot.epoch, false, 0};
     const auto session = g_pipe_clients.find(snapshot.client_id);
     if (session != g_pipe_clients.end())
     {
-        focus_token = session->second.focus_token;
+        active.focus_token = session->second.focus_token;
+        // A state reported under an older focus session says nothing about
+        // the current one; a fresh activation always reports again.
+        if (active.focus_token != 0 && session->second.focus_field_token == active.focus_token)
+        {
+            active.focus_field_known = true;
+            active.focus_field_editable = session->second.focus_field_editable;
+            active.focus_field_serial = session->second.focus_field_serial;
+        }
     }
-    return {snapshot.client_id, snapshot.epoch, false, focus_token};
+    return active;
 }
 
 bool IsActivePipeClient(uint64_t client_id, uint64_t activation_epoch)
@@ -1177,6 +1324,83 @@ bool IsPipeActivationCurrent(uint64_t client_id, uint64_t activation_epoch)
 {
     std::lock_guard lock(g_pipe_clients_mutex);
     return g_active_client_state.matches(client_id, activation_epoch);
+}
+
+namespace
+{
+// client_id is pid << 32 | tid of the TSF thread. A match against the foreground
+// window's thread, or the thread owning its keyboard focus, means the user is
+// looking at this TIP.
+//
+// The focused control does not have to live in the foreground window's process.
+// UWP-style apps are framed by ApplicationFrameHost, so GetForegroundWindow()
+// returns the frame while the TSF client sits in the app process: Settings is the
+// frame from ApplicationFrameHost with the focused control in SystemSettings.exe.
+// Thread ids are unique per system, so the focus match compares the thread alone.
+bool ClientOwnsForegroundInput(HWND foreground, uint64_t client_id)
+{
+    DWORD process_id = 0;
+    const DWORD thread_id = GetWindowThreadProcessId(foreground, &process_id);
+    if (thread_id == 0)
+    {
+        return false;
+    }
+
+    const DWORD client_process_id = static_cast<DWORD>(client_id >> 32);
+    const DWORD client_thread_id = static_cast<DWORD>(client_id & 0xFFFFFFFFull);
+    if (client_thread_id == thread_id && client_process_id == process_id)
+    {
+        return true;
+    }
+
+    GUITHREADINFO info{sizeof(info)};
+    if (!GetGUIThreadInfo(thread_id, &info) || !info.hwndFocus)
+    {
+        return false;
+    }
+    return GetWindowThreadProcessId(info.hwndFocus, nullptr) == client_thread_id;
+}
+} // namespace
+
+bool IsForegroundInputThreadConnectedPipeClient()
+{
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground)
+    {
+        return false;
+    }
+
+    // Snapshot under the lock, then ask Windows about each thread outside it:
+    // GUITHREADINFO crosses into another process, and the pipe threads must not
+    // queue behind that.
+    std::vector<uint64_t> clients;
+    {
+        std::lock_guard lock(g_pipe_clients_mutex);
+        clients.reserve(g_pipe_clients.size());
+        for (const auto &entry : g_pipe_clients)
+        {
+            clients.push_back(entry.first);
+        }
+    }
+
+    for (const uint64_t client_id : clients)
+    {
+        if (ClientOwnsForegroundInput(foreground, client_id))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PipeClientOwnsForegroundInput(uint64_t client_id)
+{
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground || client_id == 0)
+    {
+        return false;
+    }
+    return ClientOwnsForegroundInput(foreground, client_id);
 }
 
 void ShutdownPipeClients()
@@ -1503,6 +1727,9 @@ bool SendWorkerPackets(uint64_t client_id, uint64_t activation_epoch, bool requi
 bool SendWorkerPacket(uint64_t client_id, uint64_t activation_epoch, bool require_active, UINT msg_type,
                       const std::wstring &pipe_data)
 {
+    if (msg_type == FanyImeWorkerReplyType::TemporaryJapanesePolicyChanged &&
+        !ClientNegotiatedTemporaryJapanese(client_id))
+        return true;
     FanyImeNamedpipeDataToTsfWorkerThread packet = {};
     packet.msg_type = msg_type;
     if (!CopyPipeText(packet.data, pipe_data))
@@ -1639,7 +1866,81 @@ void SendToTsfWorkerThreadViaNamedpipe(UINT msg_type, const std::wstring &pipeDa
     SendWorkerPacket(active.client_id, active.epoch, true, msg_type, pipeData);
 }
 
-void BroadcastToTsfWorkerThreadViaNamedpipe(UINT msg_type, const std::wstring &pipeData)
+void BroadcastConfiguredInputModeState(uint64_t excluded_input_mode_client_id)
+{
+    BroadcastToTsfWorkerThreadViaNamedpipe(Global::DataFromServerMsgTypeToTsfWorkerThread::InputModeChanged,
+                                           GetActiveInputMode() == "japanese" ? L"1" : L"0",
+                                           excluded_input_mode_client_id);
+    BroadcastToTsfWorkerThreadViaNamedpipe(Global::DataFromServerMsgTypeToTsfWorkerThread::ZhuyinSchemeChanged,
+                                           GetConfiguredActiveInputScheme() == SchemeType::Zhuyin ? L"1" : L"0");
+    BroadcastToTsfWorkerThreadViaNamedpipe(
+        Global::DataFromServerMsgTypeToTsfWorkerThread::ZhuyinCandidateListOpenChanged, L"0");
+    BroadcastToTsfWorkerThreadViaNamedpipe(Global::DataFromServerMsgTypeToTsfWorkerThread::MidSentenceHelpcodeChanged,
+                                           FormatMidSentenceHelpcodeWorkerPayload());
+    BroadcastToTsfWorkerThreadViaNamedpipe(
+        Global::DataFromServerMsgTypeToTsfWorkerThread::MidSentenceHelpcodeSemicolonChanged,
+        FormatMidSentenceHelpcodeSemicolonWorkerPayload());
+    BroadcastToTsfWorkerThreadViaNamedpipe(Global::DataFromServerMsgTypeToTsfWorkerThread::DirectHelpcodeChanged,
+                                           FormatDirectHelpcodeWorkerPayload());
+    BroadcastToTsfWorkerThreadViaNamedpipe(
+        Global::DataFromServerMsgTypeToTsfWorkerThread::DirectHelpcodeEndTriggerChanged,
+        FormatDirectHelpcodeEndTriggerWorkerPayload());
+    // 生效的翻页触发组随方案变（日语模式、换到五笔时为 0），切换输入模式时一并重发。
+    BroadcastToTsfWorkerThreadViaNamedpipe(Global::DataFromServerMsgTypeToTsfWorkerThread::PagingHelpcodeKeysChanged,
+                                           FormatPagingHelpcodeWorkerPayload());
+    BroadcastToTsfWorkerThreadViaNamedpipe(
+        Global::DataFromServerMsgTypeToTsfWorkerThread::MidSentenceHelpcodeUppercaseChanged,
+        FormatMidSentenceHelpcodeUppercaseWorkerPayload());
+    BroadcastToTsfWorkerThreadViaNamedpipe(Global::DataFromServerMsgTypeToTsfWorkerThread::EndHelpcodeTriggersChanged,
+                                           FormatEndHelpcodeTriggersWorkerPayload());
+    BroadcastToTsfWorkerThreadViaNamedpipe(FanyImeWorkerReplyType::TemporaryJapanesePolicyChanged,
+                                           FanyNamedPipe::TemporaryJapanesePolicyPayload());
+    BroadcastToTsfWorkerThreadViaNamedpipe(Global::DataFromServerMsgTypeToTsfWorkerThread::VModeChanged,
+                                           FormatVModeWorkerPayload());
+    BroadcastToTsfWorkerThreadViaNamedpipe(Global::DataFromServerMsgTypeToTsfWorkerThread::PagingCommaPeriodChanged,
+                                           FormatPagingCommaPeriodWorkerPayload());
+}
+
+void BroadcastToTsfWorkerThreadViaNamedpipe(UINT msg_type, const std::wstring &pipeData, uint64_t excluded_client_id)
+{
+    std::vector<uint64_t> client_ids;
+    {
+        std::lock_guard lock(g_pipe_clients_mutex);
+        client_ids.reserve(g_pipe_clients.size());
+        for (const auto &[client_id, session] : g_pipe_clients)
+        {
+            if (client_id != 0 && client_id != excluded_client_id && session.to_tsf_worker_thread_pipe &&
+                session.to_tsf_worker_thread_registration_id != 0 && session.to_tsf_worker_thread_ready)
+            {
+                client_ids.push_back(client_id);
+            }
+        }
+    }
+    for (const uint64_t client_id : client_ids)
+    {
+        SendToTsfWorkerThreadClientViaNamedpipe(client_id, msg_type, pipeData);
+    }
+}
+
+bool SendTrilingualCycleState(uint64_t client_id, uint64_t activation_epoch)
+{
+    // During an upgrade a host can keep an older DLL loaded. It ignores this
+    // opcode anyway, and a client that has not negotiated yet gets the
+    // setting again on activation.
+    if (!ClientNegotiatedTrilingualCycle(client_id))
+    {
+        return false;
+    }
+    const std::wstring payload = GetConfiguredTrilingualCycleEnabled() ? L"1" : L"0";
+    return activation_epoch != 0
+               ? SendToTsfWorkerThreadClientViaNamedpipe(
+                     client_id, activation_epoch,
+                     Global::DataFromServerMsgTypeToTsfWorkerThread::TrilingualCycleChanged, payload)
+               : SendToTsfWorkerThreadClientViaNamedpipe(
+                     client_id, Global::DataFromServerMsgTypeToTsfWorkerThread::TrilingualCycleChanged, payload);
+}
+
+void BroadcastTrilingualCycleState()
 {
     std::vector<uint64_t> client_ids;
     {
@@ -1656,6 +1957,6 @@ void BroadcastToTsfWorkerThreadViaNamedpipe(UINT msg_type, const std::wstring &p
     }
     for (const uint64_t client_id : client_ids)
     {
-        SendToTsfWorkerThreadClientViaNamedpipe(client_id, msg_type, pipeData);
+        SendTrilingualCycleState(client_id);
     }
 }

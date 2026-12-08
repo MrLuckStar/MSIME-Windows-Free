@@ -2,22 +2,34 @@
 #include "config/ime_config.h"
 #include "ime_windows.h"
 #include "settings/settings_launcher.h"
-#include "utils/webview_utils.h"
-#include "webview2/windows_webview2.h"
+#include "utils/window_utils.h"
+#include "window/floating_toolbar_presenter.h"
 #include "defines/globals.h"
 #include "defines/defines.h"
+#include "ipc/event_listener.h"
 #include "watchdog/watchdog_protocol.h"
 #include "log/ftb_diag_log.h"
 #include <atomic>
 #include <fmt/xchar.h>
 #include <winuser.h>
 
-void OnWinEvent(HWND hwnd);
+void OnWinEvent(HWND hwnd, DWORD event);
 
 namespace
 {
 std::atomic<int> g_caps_lock{0};
+// Low-level hooks get every typematic repeat of a held key with no repeat
+// flag, but Windows toggles Caps Lock only on the first press.
+bool g_caps_key_held = false;
+
+void PublishServerCapsLockState(int enabled)
+{
+    if (::global_hwnd_ftb && IsWindow(::global_hwnd_ftb))
+    {
+        PostMessage(::global_hwnd_ftb, UPDATE_FTB_CAPS_LOCK, static_cast<WPARAM>(enabled), 0);
+    }
 }
+} // namespace
 
 void InitServerCapsLockState()
 {
@@ -29,13 +41,35 @@ int GetServerCapsLockState()
     return g_caps_lock.load(std::memory_order_relaxed);
 }
 
+void SyncServerCapsLockState(bool enabled)
+{
+    const int next = enabled ? 1 : 0;
+    if (g_caps_lock.exchange(next, std::memory_order_relaxed) != next)
+    {
+        PublishServerCapsLockState(next);
+    }
+}
+
 bool IsKeyPressed(int vk)
 {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
+void RestartServerProcess()
+{
+    if (g_hHook)
+        UnhookWindowsHookEx(g_hHook);
+    ExitProcess(WatchdogProtocol::kRestartExitCode);
+}
+
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
+    if (nCode == HC_ACTION && (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) &&
+        reinterpret_cast<KBDLLHOOKSTRUCT *>(lParam)->vkCode == VK_CAPITAL)
+    {
+        g_caps_key_held = false;
+    }
+
     // When Alt is held, Windows normally reports the following non-system key
     // as WM_SYSKEYDOWN rather than WM_KEYDOWN.  Handle both; otherwise all of
     // the Ctrl+Shift+Alt shortcuts depend on modifier press order.
@@ -43,14 +77,12 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
     {
         KBDLLHOOKSTRUCT *p = (KBDLLHOOKSTRUCT *)lParam;
 
-        if (p->vkCode == VK_CAPITAL && (p->flags & LLKHF_UP) == 0)
+        if (p->vkCode == VK_CAPITAL && (p->flags & LLKHF_UP) == 0 && !g_caps_key_held)
         {
+            g_caps_key_held = true;
             const int next = g_caps_lock.load(std::memory_order_relaxed) ? 0 : 1;
             g_caps_lock.store(next, std::memory_order_relaxed);
-            if (::global_hwnd_ftb && IsWindow(::global_hwnd_ftb))
-            {
-                PostMessage(::global_hwnd_ftb, UPDATE_FTB_CAPS_LOCK, static_cast<WPARAM>(next), 0);
-            }
+            PublishServerCapsLockState(next);
         }
 
         bool ctrl = IsKeyPressed(VK_CONTROL);
@@ -83,8 +115,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
         //
         if (ctrl && shift && alt && p->vkCode == 'R')
         {
-            UnhookWindowsHookEx(g_hHook);
-            ExitProcess(WatchdogProtocol::kRestartExitCode);
+            RestartServerProcess();
         }
 
         //
@@ -103,6 +134,14 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
             return CallNextHookEx(g_hHook, nCode, wParam, lParam);
         }
 
+        // DR Dict 查预编辑：Ctrl+Alt+Enter（不带 Shift、Win）。必须在钩子里认：Edge / Chrome 不把按着 Alt 的
+        // 键交给 TSF，输入法根本收不到这颗回车。候选窗不显示时上面已经放行，应用自己的 Ctrl+Alt+Enter 不受
+        // 影响；开关关着也放行。这里只排一个任务就返回，取预编辑、查词、清组合都在工作线程上做。
+        if (ctrl && alt && !shift && !win && p->vkCode == VK_RETURN && GetConfiguredDrDictLookupPreeditHotkey())
+        {
+            FanyNamedPipe::EnqueueDictionaryPreeditLookup();
+            return 1;
+        }
         if (ctrl && alt && shift)
         {
             // 只处理主键盘数字
@@ -159,24 +198,22 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
 
     if (event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_SYSTEM_FOREGROUND)
     {
-        OnWinEvent(hwnd);
+        OnWinEvent(hwnd, event);
     }
 }
 
 static bool g_isHiddenDueToFullscreen = false;
 
-void OnWinEvent(HWND hwnd)
+void OnWinEvent(HWND hwnd, DWORD event)
 {
     if (!IsWindow(hwnd) || !IsWindowVisible(hwnd))
         return;
 
-    // Stay out of the way until the toolbar can actually paint. While WebView2 is
-    // warming up the host is deliberately kept "visible" (DWM-cloaked), so the
-    // check below would happily act on a toolbar that is not on screen yet and
-    // leave g_isHiddenDueToFullscreen set for a restore nobody asked for.
-    // Skipping loses nothing: the apply that runs on navigation-completed
-    // evaluates fullscreen itself.
-    if (!IsFloatingToolbarWebviewReady())
+    // Stay out of the way while the toolbar cannot paint: without a presenter
+    // the host is only ever cloaked, so the check below would act on a toolbar
+    // that is not on screen and leave g_isHiddenDueToFullscreen set for a
+    // restore nobody asked for.
+    if (!FloatingToolbarPresenter::Instance().IsBound())
         return;
 
     hwnd = GetForegroundWindow();
@@ -210,6 +247,13 @@ void OnWinEvent(HWND hwnd)
             ApplyConfiguredFloatingToolbarVisibility(L"fullscreen-exit");
             g_isHiddenDueToFullscreen = false;
         }
+    }
+
+    // Ownership belongs to the focused window, so only a real foreground change
+    // can answer it. Location changes fire per caret move and stay cheap.
+    if (event == EVENT_SYSTEM_FOREGROUND)
+    {
+        ScheduleFloatingToolbarForegroundReconcile();
     }
 
     // g_fullscreen_states[hwnd] = nowFullscreen;

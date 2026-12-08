@@ -4,6 +4,45 @@
 #include "MetasequoiaIME.h"
 #include "CandidateListUIPresenter.h"
 #include "Ipc.h"
+#include "FocusAnnouncementPolicy.h"
+
+namespace
+{
+struct FocusedField
+{
+    // The document can take text: it has a context that is not read-only.
+    bool editable = false;
+    // The window of the document's active view; hosts that expose none fall
+    // back to this thread's keyboard focus window.
+    HWND window = nullptr;
+};
+
+FocusedField ResolveFocusedField(_In_opt_ ITfDocumentMgr *documentMgr)
+{
+    FocusedField field;
+    ITfContext *context = nullptr;
+    if (documentMgr && SUCCEEDED(documentMgr->GetTop(&context)) && context)
+    {
+        TF_STATUS status{};
+        field.editable = FAILED(context->GetStatus(&status)) || (status.dwDynamicFlags & TF_SD_READONLY) == 0;
+        ITfContextView *view = nullptr;
+        if (SUCCEEDED(context->GetActiveView(&view)) && view)
+        {
+            if (FAILED(view->GetWnd(&field.window)))
+            {
+                field.window = nullptr;
+            }
+            view->Release();
+        }
+        context->Release();
+    }
+    if (!field.window)
+    {
+        field.window = GetFocus();
+    }
+    return field;
+}
+} // namespace
 
 //+---------------------------------------------------------------------------
 //
@@ -42,22 +81,39 @@ STDAPI CMetasequoiaIME::OnUninitDocumentMgr(_In_ ITfDocumentMgr *pDocMgr)
 // focus document, or now no document holds the input focus.
 //----------------------------------------------------------------------------
 
-STDAPI CMetasequoiaIME::OnSetFocus(_In_ ITfDocumentMgr *pDocMgrFocus, _In_ ITfDocumentMgr *pDocMgrPrevFocus)
+STDAPI CMetasequoiaIME::OnSetFocus(_In_ ITfDocumentMgr *pDocMgrFocus, _In_ ITfDocumentMgr * /*pDocMgrPrevFocus*/)
 {
     if (!IsNamedpipeFocusStateOwner(this))
     {
         return S_OK;
     }
 
-    if (pDocMgrFocus && _pContext && _IsComposing() && !_localSessionResetPending.load(std::memory_order_acquire))
+    const bool documentChanged = (pDocMgrFocus == nullptr) != (_pDocMgrLastFocused == nullptr) ||
+                                 (pDocMgrFocus && !_IsSameComObject(pDocMgrFocus, _pDocMgrLastFocused));
+    if (documentChanged)
+    {
+        // The badge belongs to the document it was shown for, even when
+        // editors share an HWND (or expose none). This hides only the badge;
+        // candidate and input state follow their own focus rules below.
+        SendHideCaretStateEventToUIProcessViaNamedPipe();
+    }
+
+    const bool windowsTextInputHostTransition =
+        _focusLostToWindowsTextInputHost || _CaptureWindowsTextInputHostFocusLoss();
+    // Voice previews must also be cancelled on their old context when focus
+    // leaves for a desktop/button with no document. Preserve transient-NULL
+    // behavior for ordinary IME compositions and the existing Win+. exception.
+    if ((pDocMgrFocus || (_voiceCompositionActive && !windowsTextInputHostTransition)) && _pContext && _IsComposing() &&
+        !_localSessionResetPending.load(std::memory_order_acquire))
     {
         ITfDocumentMgr *compositionDocumentMgr = nullptr;
         const HRESULT ownerHr = _pContext->GetDocumentMgr(&compositionDocumentMgr);
-        if (FAILED(ownerHr) || compositionDocumentMgr == nullptr ||
+        if (!pDocMgrFocus || FAILED(ownerHr) || compositionDocumentMgr == nullptr ||
             !_IsSameComObject(compositionDocumentMgr, pDocMgrFocus))
         {
             _DebugCompositionRecovery(L"focus-document-mismatch", ownerHr);
-            MarkNamedpipeSessionDirtyForOwner(this);
+            // The composition belongs to another document; the pipes are fine.
+            _ResetSessionAfterFailure(DeferredKeyFailureKind::Resync);
         }
         if (compositionDocumentMgr)
         {
@@ -70,8 +126,35 @@ STDAPI CMetasequoiaIME::OnSetFocus(_In_ ITfDocumentMgr *pDocMgrFocus, _In_ ITfDo
     // unequal. Resetting smart-punctuation there drops a just-armed ASCII
     // rejection before the user can retype. The reject spot is already keyed by
     // (punct key + preceding char); other keys / caret moves clear it instead.
-    const bool windowsTextInputHostTransition =
-        _focusLostToWindowsTextInputHost || _CaptureWindowsTextInputHostFocusLoss();
+    // Decided before the reconnect below flips g_connected. Returning from
+    // TextInputHost (Win+.) lands back in the same field, so it never counts
+    // as moving to another one, however focus was routed meanwhile.
+    bool focusedFieldEditable = false;
+    {
+        const FocusedField field = ResolveFocusedField(pDocMgrFocus);
+        focusedFieldEditable = field.editable;
+        const bool focusWindowChanged = field.window != _focusAnnouncementWindow;
+        const bool focusSessionStarted = !Global::g_connected;
+        const bool announce = !windowsTextInputHostTransition &&
+                              ShouldAnnounceDocumentFocus(field.editable, focusWindowChanged,
+                                                          _focusAnnouncementEditable, focusSessionStarted);
+        if (announce)
+        {
+            _ScheduleFocusedInputModeAnnouncement();
+        }
+        if (Global::TsfDiagnosticLogEnabled.load(std::memory_order_relaxed))
+        {
+            QueueTsfDiagnosticLog(fmt::format(L"[caret-state] focus editable={} window_changed={} prev_editable={} "
+                                              L"session_started={} text_input_host={} announce={}",
+                                              field.editable, focusWindowChanged, _focusAnnouncementEditable,
+                                              focusSessionStarted, windowsTextInputHostTransition, announce));
+        }
+        if (field.editable)
+        {
+            _focusAnnouncementWindow = field.window;
+        }
+        _focusAnnouncementEditable = field.editable;
+    }
 
     if (pDocMgrFocus && _focusLossDeferPending)
     {
@@ -84,12 +167,17 @@ STDAPI CMetasequoiaIME::OnSetFocus(_In_ ITfDocumentMgr *pDocMgrFocus, _In_ ITfDo
         _focusLossDeferPending = false;
     }
 
-    // bcaf34e used document focus as the authoritative reconnect boundary.
-    // The modern protocol preserves that behavior with a new activation epoch
-    // on the existing healthy transport; EnsureNamedpipeFocusSessionActivated
-    // physically reopens a channel as well when its health check fails.
-    if (pDocMgrFocus && (!Global::g_connected || windowsTextInputHostTransition))
+    // Document focus authorizes a new session only while this TSF thread owns
+    // input focus. Background documents keep their bookkeeping below; the
+    // thread-focus callback resumes their connection when they become active.
+    if (pDocMgrFocus && IsNamedpipeThreadFocused() && (!Global::g_connected || windowsTextInputHostTransition))
     {
+        // A genuine focus-session handover starts here: the activation token
+        // that the pending smart-punctuation action was armed under is about
+        // to be replaced, so the action must not survive into the new session.
+        // The frequent Chromium document swap below keeps the token and must
+        // leave the action alone.
+        _ClearSmartPunctuationAction();
         Global::g_connected = true;
         _workerCommitReady.store(false, std::memory_order_release);
         RequireNamedpipeFocusActivation();
@@ -109,6 +197,10 @@ STDAPI CMetasequoiaIME::OnSetFocus(_In_ ITfDocumentMgr *pDocMgrFocus, _In_ ITfDo
             SetTimer(_msgWndHandle, TIMER_DEFERRED_FOCUS_LOSS, FOCUS_LOSS_DEFER_MS, nullptr);
         }
     }
+
+    // After the connect block: a session that still has to activate reports
+    // this state from its activation instead of from here.
+    _ReportFocusField(pDocMgrFocus, focusedFieldEditable, false);
 
     if (_msgWndHandle && IsWindow(_msgWndHandle))
     {
@@ -143,13 +235,13 @@ STDAPI CMetasequoiaIME::OnSetFocus(_In_ ITfDocumentMgr *pDocMgrFocus, _In_ ITfDo
         ITfContext *pTfContext = _pCandidateListUIPresenter->_GetContextDocument();
         if ((nullptr != pTfContext) && SUCCEEDED(pTfContext->GetDocumentMgr(&pCandidateListDocumentMgr)))
         {
-            if (pCandidateListDocumentMgr != pDocMgrFocus)
+            if (_IsSameComObject(pCandidateListDocumentMgr, pDocMgrFocus))
             {
-                _pCandidateListUIPresenter->OnKillThreadFocus();
+                _pCandidateListUIPresenter->OnSetThreadFocus();
             }
             else
             {
-                _pCandidateListUIPresenter->OnSetThreadFocus();
+                _pCandidateListUIPresenter->OnKillThreadFocus();
             }
 
             pCandidateListDocumentMgr->Release();
@@ -209,7 +301,7 @@ void CMetasequoiaIME::_HandleFocusedContextStackChange(_In_opt_ ITfContext *chan
     ITfDocumentMgr *focusedDocument = nullptr;
     if (FAILED(changedContext->GetDocumentMgr(&changedDocument)) || changedDocument == nullptr ||
         FAILED(_pThreadMgr->GetFocus(&focusedDocument)) || focusedDocument == nullptr ||
-        changedDocument != focusedDocument)
+        !_IsSameComObject(changedDocument, focusedDocument))
     {
         if (changedDocument)
         {
@@ -229,7 +321,7 @@ void CMetasequoiaIME::_HandleFocusedContextStackChange(_In_opt_ ITfContext *chan
         changedDocument->Release();
         return;
     }
-    const bool topContextChanged = newTopContext != _pTextEditSinkContext;
+    const bool topContextChanged = !_IsSameComObject(newTopContext, _pTextEditSinkContext);
     newTopContext->Release();
     if (!topContextChanged)
     {
@@ -253,14 +345,38 @@ void CMetasequoiaIME::_HandleFocusedContextStackChange(_In_opt_ ITfContext *chan
     }
 
     _ClearDeferredKeyDowns();
+    SendHideCaretStateEventToUIProcessViaNamedPipe();
+    // The pending smart-punctuation action was armed for the old top context;
+    // the edit session that would consume it is about to be invalidated too.
+    _ClearSmartPunctuationAction();
     MarkNamedpipeSessionDirtyForOwner(this);
     const UINT resetToken = _localSessionResetToken.load(std::memory_order_acquire);
     _RequestLocalSessionReset(resetContext, resetToken);
     _InitTextEditSink(focusedDocument);
+    // A pushed or popped context is another editor inside the same document.
+    _ReportFocusField(focusedDocument, ResolveFocusedField(focusedDocument).editable, true);
 
     resetContext->Release();
     focusedDocument->Release();
     changedDocument->Release();
+}
+
+void CMetasequoiaIME::_ReportFocusField(_In_opt_ ITfDocumentMgr *documentMgr, bool editable, bool contextChanged)
+{
+    // NULL focus says nothing about which field comes next: keep the serial so
+    // returning to the same document (Win+., Excel cell edit) stays that field.
+    bool newField = contextChanged;
+    if (documentMgr && !_IsSameComObject(documentMgr, _pFocusFieldDocMgr))
+    {
+        if (_pFocusFieldDocMgr)
+        {
+            _pFocusFieldDocMgr->Release();
+        }
+        _pFocusFieldDocMgr = documentMgr;
+        _pFocusFieldDocMgr->AddRef();
+        newField = true;
+    }
+    UpdateNamedpipeFocusField(documentMgr != nullptr && editable, newField);
 }
 
 //+---------------------------------------------------------------------------

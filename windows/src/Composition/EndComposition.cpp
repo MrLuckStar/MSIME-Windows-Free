@@ -2,9 +2,9 @@
 #include "Globals.h"
 #include "EditSession.h"
 #include "MetasequoiaIME.h"
+#include "stats_collector.h"
 #include <debugapi.h>
 #include <fmt/xchar.h>
-#include "../Utils/PerfTimer.h"
 
 namespace
 {
@@ -87,10 +87,14 @@ class CEndCompositionEditSession : public CEditSessionBase
 //
 //----------------------------------------------------------------------------
 
-void CMetasequoiaIME::_TerminateComposition(TfEditCookie ec, _In_ ITfContext *pContext, BOOL isCalledFromDeactivate)
+void CMetasequoiaIME::_TerminateComposition(TfEditCookie ec, _In_ ITfContext *pContext, BOOL isCalledFromDeactivate,
+                                            _Out_opt_ HRESULT *result)
 {
     isCalledFromDeactivate;
-    PerfTimer timer;
+    if (result)
+    {
+        *result = S_OK;
+    }
 
     if (_pComposition != nullptr)
     {
@@ -106,21 +110,45 @@ void CMetasequoiaIME::_TerminateComposition(TfEditCookie ec, _In_ ITfContext *pC
             ownerContext->AddRef();
         }
 
-        // remove the display attribute from the composition range.
-        PerfTimer clearDisplayAttrTimer;
-        _ClearCompositionDisplayAttributes(ec, pContext, terminatingComposition);
-        double clearDisplayAttrElapsedMs = clearDisplayAttrTimer.ElapsedMs();
+        // Read the committed text before any COM call below can change or end
+        // the composition. The cancel path has already wiped the range, so a
+        // cancelled composition classifies to zero and does not count. The
+        // strict path counts only once the host has accepted the end: a refused
+        // end is cancelled by the failure reset and never reaches the document.
+        MsimeStats::CharClassCounts deferredStats;
+        const bool statsDeferred =
+            _CaptureCompositionStats(ec, terminatingComposition, result ? &deferredStats : nullptr);
 
-        PerfTimer endCompositionTimer;
+        // remove the display attribute from the composition range.
+        _ClearCompositionDisplayAttributes(ec, pContext, terminatingComposition);
+
         const HRESULT endResult = SafeEndComposition(terminatingComposition, ec);
+        if (result)
+        {
+            *result = endResult;
+            if (endResult != S_OK)
+            {
+                // Cycle must not change modes after a refused end. Keep the
+                // current composition owned so the normal failure reset can
+                // cancel it; a re-entrant termination already owns its cleanup.
+                if (ownerContext)
+                {
+                    ownerContext->Release();
+                }
+                terminatingComposition->Release();
+                return;
+            }
+            if (statsDeferred)
+            {
+                MsimeStats::QueueStatisticsEvent(deferredStats);
+            }
+        }
         if (FAILED(endResult) && _pComposition == terminatingComposition)
         {
             // if we fail to EndComposition, then we need to close the reverse reading window.
             _DeleteCandidateList(TRUE, pContext);
         }
-        double endCompositionElapsedMs = endCompositionTimer.ElapsedMs();
 
-        PerfTimer releaseCompositionTimer;
         if (_pComposition == terminatingComposition)
         {
             _pComposition->Release();
@@ -137,13 +165,10 @@ void CMetasequoiaIME::_TerminateComposition(TfEditCookie ec, _In_ ITfContext *pC
             // newer composition on the same ITfContext pointer.
             if (_pContext == ownerContext && _pContext)
             {
-                PerfTimer releaseContextTimer;
                 _pContext->Release();
                 _pContext = nullptr;
-                double releaseContextElapsedMs = releaseContextTimer.ElapsedMs();
             }
         }
-        double releaseCompositionElapsedMs = releaseCompositionTimer.ElapsedMs();
 
         if (ownerContext)
         {
@@ -170,16 +195,13 @@ HRESULT CMetasequoiaIME::_EndComposition(_In_opt_ ITfContext *pContext, _In_opt_
     CEndCompositionEditSession *pEditSession = new (std::nothrow)
         CEndCompositionEditSession(this, pContext, target, _CaptureFocusSessionToken(), bypassFocusValidation);
     HRESULT hr = S_OK;
-    PerfTimer timer;
 
     if (nullptr != pEditSession)
     {
-        PerfTimer requestTimer;
         HRESULT editSessionHr = E_FAIL;
         const HRESULT requestHr = pContext->RequestEditSession(_tfClientId, pEditSession,
                                                                TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &editSessionHr);
         hr = FAILED(requestHr) ? requestHr : editSessionHr;
-        double requestElapsedMs = requestTimer.ElapsedMs();
         pEditSession->Release();
     }
     else

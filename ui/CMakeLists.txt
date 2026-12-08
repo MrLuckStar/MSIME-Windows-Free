@@ -20,15 +20,32 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 add_library(msimeui STATIC
+    src/Accordion.cpp
+    src/AnimatedImage.cpp
+    src/Animation.cpp
     src/Application.cpp
     src/Brush.cpp
-    src/Controls.cpp
+    src/Button.cpp
+    src/CandidateList.cpp
+    src/ComboBox.cpp
+    src/ControlsInternal.cpp
     src/DebugLog.cpp
     src/DeviceResources.cpp
     src/Fonts.cpp
+    src/Image.cpp
+    src/ImageMask.cpp
+    src/ListView.cpp
+    src/Menu.cpp
+    src/PagerArrows.cpp
+    src/Popup.cpp
+    src/RangeControls.cpp
+    src/Separator.cpp
+    src/TabControl.cpp
     src/TextBox.cpp
+    src/TreeView.cpp
     src/Layout.cpp
     src/Scene.cpp
+    src/ScrollAxis.cpp
     src/Theme.cpp
     src/Window.cpp
     src/WindowClass.cpp
@@ -39,14 +56,19 @@ add_library(msimeui STATIC
     src/tsf/TextLayout.cpp
     src/tsf/TextStore.cpp
     src/tsf/TsfTextServices.cpp
+    include/msimeui/AnimatedImage.h
+    include/msimeui/Animation.h
     include/msimeui/Application.h
     include/msimeui/Brush.h
+    src/ControlsInternal.h
     src/DebugLog.h
     include/msimeui/Controls.h
     include/msimeui/DeviceResources.h
     include/msimeui/Fonts.h
+    include/msimeui/ImageMask.h
     include/msimeui/Layout.h
     include/msimeui/Scene.h
+    include/msimeui/ScrollAxis.h
     include/msimeui/Theme.h
     include/msimeui/Types.h
     include/msimeui/Window.h
@@ -81,6 +103,9 @@ target_link_libraries(msimeui PUBLIC
     uuid.lib
     windowscodecs.lib
     shlwapi.lib
+    # DeviceResources backdrop composition (Windows.UI.Composition through the WRL ABI).
+    runtimeobject.lib
+    CoreMessaging.lib
 )
 
 add_executable(msimeui-demo WIN32
@@ -129,6 +154,9 @@ target_link_libraries(msimeui-handwriting-demo PRIVATE msimeui windowsapp.lib)
 target_compile_features(msimeui-handwriting-demo PRIVATE cxx_std_20)
 
 if(MSVC)
+    # include/msimeui/Controls.h is UTF-8 without a BOM, so every consumer of msimeui has to read
+    # it as UTF-8 too; otherwise a CJK-locale build (code page 936) swallows lines and fails.
+    target_compile_options(msimeui PUBLIC /utf-8)
     target_compile_options(msimeui PRIVATE /W4 /permissive-)
     target_compile_options(msimeui-demo PRIVATE /W4 /permissive-)
     target_compile_options(msimeui-emoji-panel PRIVATE /W4 /permissive-)

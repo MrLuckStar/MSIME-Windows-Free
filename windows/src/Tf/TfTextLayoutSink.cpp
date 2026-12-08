@@ -3,9 +3,9 @@
 #include "TfTextLayoutSink.h"
 #include "MetasequoiaIME.h"
 #include "GetTextExtentEditSession.h"
+#include "CaretAnchorPolicy.h"
 #include <debugapi.h>
 #include <fmt/xchar.h>
-#include "../Utils/PerfTimer.h"
 
 POINT GetPhysicalTextAnchor(_In_ ITfContextView *pContextView, _In_ const RECT &textExtent)
 {
@@ -14,6 +14,13 @@ POINT GetPhysicalTextAnchor(_In_ ITfContextView *pContextView, _In_ const RECT &
     if (SUCCEEDED(pContextView->GetWnd(&hostWindow)) && hostWindow)
     {
         hostWindow = GetAncestor(hostWindow, GA_ROOT);
+        MONITORINFO monitorInfo{sizeof(monitorInfo)};
+        if (hostWindow && Global::IsCandidatePinnedTopLeftProcess(Global::current_process_name) &&
+            GetMonitorInfoW(MonitorFromWindow(hostWindow, MONITOR_DEFAULTTONEAREST), &monitorInfo))
+        {
+            // The Server clamps the card inside the work area, so this lands it flush in the corner.
+            anchor = {monitorInfo.rcWork.left, monitorInfo.rcWork.top};
+        }
         POINT physicalAnchor = anchor;
         if (hostWindow && LogicalToPhysicalPointForPerMonitorDPI(hostWindow, &physicalAnchor))
         {
@@ -21,6 +28,43 @@ POINT GetPhysicalTextAnchor(_In_ ITfContextView *pContextView, _In_ const RECT &
         }
     }
     return anchor;
+}
+
+bool ResolveCollapsedSelectionAnchor(_In_ ITfContext *context, TfEditCookie editCookie, _Out_ POINT *anchor)
+{
+    if (!context || !anchor)
+        return false;
+
+    TF_SELECTION selection{};
+    ULONG fetched = 0;
+    const HRESULT selectionResult = context->GetSelection(editCookie, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
+    if (FAILED(selectionResult) || fetched != 1 || !selection.range)
+    {
+        if (selection.range)
+            selection.range->Release();
+        return false;
+    }
+
+    const TfAnchor caretAnchor = selection.style.ase == TF_AE_START ? TF_ANCHOR_START : TF_ANCHOR_END;
+    bool resolved = false;
+    if (SUCCEEDED(selection.range->Collapse(editCookie, caretAnchor)))
+    {
+        ITfContextView *view = nullptr;
+        RECT rect{};
+        BOOL clipped = TRUE;
+        const HRESULT viewResult = context->GetActiveView(&view);
+        if (SUCCEEDED(viewResult) && view &&
+            SUCCEEDED(view->GetTextExt(editCookie, selection.range, &rect, &clipped)) &&
+            IsUsableCaretExtent(rect.left, rect.top, rect.right, rect.bottom))
+        {
+            *anchor = GetPhysicalTextAnchor(view, rect);
+            resolved = true;
+        }
+        if (view)
+            view->Release();
+    }
+    selection.range->Release();
+    return resolved;
 }
 
 CTfTextLayoutSink::CTfTextLayoutSink(_In_ CMetasequoiaIME *pTextService)
@@ -101,16 +145,12 @@ STDAPI_(ULONG) CTfTextLayoutSink::Release()
 STDAPI CTfTextLayoutSink::OnLayoutChange(_In_ ITfContext *pContext, TfLayoutCode lcode,
                                          _In_ ITfContextView *pContextView)
 {
-    PerfTimer timer;
-    const bool isDocumentContext = (pContext == _pContextDocument);
-
     // we're interested in only document context.
     if (pContext != _pContextDocument)
     {
         return S_OK;
     }
 
-    double requestEditSessionElapsedMs = 0;
     switch (lcode)
     {
     case TF_LC_CREATE: {
@@ -122,9 +162,7 @@ STDAPI CTfTextLayoutSink::OnLayoutChange(_In_ ITfContext *pContext, TfLayoutCode
         if (nullptr != (pEditSession))
         {
             HRESULT hr = S_OK;
-            PerfTimer requestTimer;
             pContext->RequestEditSession(_pTextService->_GetClientId(), pEditSession, TF_ES_SYNC | TF_ES_READ, &hr);
-            requestEditSessionElapsedMs = requestTimer.ElapsedMs();
             pEditSession->Release();
         }
     }
@@ -140,7 +178,6 @@ STDAPI CTfTextLayoutSink::OnLayoutChange(_In_ ITfContext *pContext, TfLayoutCode
 HRESULT CTfTextLayoutSink::_StartLayout(_In_ ITfContext *pContextDocument, TfEditCookie ec,
                                         _In_ ITfRange *pRangeComposition)
 {
-    PerfTimer timer;
     _pContextDocument = pContextDocument;
     _pContextDocument->AddRef();
 
@@ -155,10 +192,6 @@ HRESULT CTfTextLayoutSink::_StartLayout(_In_ ITfContext *pContextDocument, TfEdi
 
 VOID CTfTextLayoutSink::_EndLayout()
 {
-    PerfTimer timer;
-    const bool hadRangeComposition = (_pRangeComposition != nullptr);
-    const bool hadContextDocument = (_pContextDocument != nullptr);
-    HRESULT unadviseHr = S_OK;
     _hasValidAnchor = false;
 
     if (_pRangeComposition)
@@ -169,7 +202,7 @@ VOID CTfTextLayoutSink::_EndLayout()
 
     if (_pContextDocument)
     {
-        unadviseHr = _UnadviseTextLayoutSink();
+        _UnadviseTextLayoutSink();
         _pContextDocument->Release();
         _pContextDocument = nullptr;
     }
@@ -177,7 +210,6 @@ VOID CTfTextLayoutSink::_EndLayout()
 
 HRESULT CTfTextLayoutSink::_AdviseTextLayoutSink()
 {
-    PerfTimer timer;
     HRESULT hr = S_OK;
     ITfSource *pSource = nullptr;
 
@@ -201,7 +233,6 @@ HRESULT CTfTextLayoutSink::_AdviseTextLayoutSink()
 
 HRESULT CTfTextLayoutSink::_UnadviseTextLayoutSink()
 {
-    PerfTimer timer;
     HRESULT hr = S_OK;
     ITfSource *pSource = nullptr;
 
@@ -241,7 +272,6 @@ HRESULT CTfTextLayoutSink::_UnadviseTextLayoutSink()
  */
 HRESULT CTfTextLayoutSink::_GetTextExt(_Out_ RECT *lpRect, _Out_ POINT *lpAnchor)
 {
-    PerfTimer timer;
     HRESULT hr = S_OK;
     BOOL isClipped = TRUE;
     ITfContextView *pContextView = nullptr;
@@ -281,10 +311,10 @@ HRESULT CTfTextLayoutSink::_GetTextExt(_Out_ RECT *lpRect, _Out_ POINT *lpAnchor
         lpRect->bottom = Global::INVALID_Y;
         *lpAnchor = {0, Global::INVALID_Y};
     }
-    else if (isClipped && lpRect && (lpRect->right <= lpRect->left || lpRect->bottom <= lpRect->top))
+    else if (isClipped && lpRect && !IsUsableCaretExtent(lpRect->left, lpRect->top, lpRect->right, lpRect->bottom))
     {
-        // Office often reports isClipped=TRUE with a still-usable rect; only reject
-        // degenerate clipped extents that would anchor the candidate off-screen.
+        // Clipping can leave a usable zero-width caret; only reject extents
+        // without a valid position and height
         lpRect->left = 0;
         lpRect->bottom = Global::INVALID_Y;
         *lpAnchor = {0, Global::INVALID_Y};

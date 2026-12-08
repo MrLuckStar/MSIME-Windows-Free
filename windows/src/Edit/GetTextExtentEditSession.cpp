@@ -4,9 +4,9 @@
 #include "TfTextLayoutSink.h"
 #include "Ipc.h"
 #include "FanyDefines.h"
+#include "CaretAnchorPolicy.h"
 #include <debugapi.h>
 #include <fmt/xchar.h>
-#include "../Utils/PerfTimer.h"
 
 //+---------------------------------------------------------------------------
 //
@@ -33,21 +33,16 @@ CGetTextExtentEditSession::CGetTextExtentEditSession(_In_ CMetasequoiaIME *pText
 
 STDAPI CGetTextExtentEditSession::DoEditSession(TfEditCookie ec)
 {
-    PerfTimer timer;
     RECT rc = {0, 0, 0, 0};
     BOOL isClipped = TRUE;
     HRESULT hr = S_OK;
-    double getTextExtElapsedMs = 0;
-    double layoutChangeElapsedMs = 0;
 
-    PerfTimer getTextExtTimer;
     hr = _pContextView->GetTextExt(ec, _pRangeComposition, &rc, &isClipped);
-    getTextExtElapsedMs = getTextExtTimer.ElapsedMs();
 
     if (SUCCEEDED(hr))
     {
-        // Office may set isClipped with a usable rect; ignore only empty extents.
-        if (isClipped && (rc.right <= rc.left || rc.bottom <= rc.top))
+        // Clipping can leave a zero-width caret with a usable position and height
+        if (isClipped && !IsUsableCaretExtent(rc.left, rc.top, rc.right, rc.bottom))
         {
             Global::Point[0] = 0;
             Global::Point[1] = Global::INVALID_Y;
@@ -66,16 +61,12 @@ STDAPI CGetTextExtentEditSession::DoEditSession(TfEditCookie ec)
             Global::firefox_like_cnt++;
             if (Global::firefox_like_cnt == 3)
             {
-                PerfTimer layoutChangeTimer;
                 _pTfTextLayoutSink->_LayoutChangeNotification(&rc);
-                layoutChangeElapsedMs = layoutChangeTimer.ElapsedMs();
             }
         }
         else
         {
-            PerfTimer layoutChangeTimer;
             _pTfTextLayoutSink->_LayoutChangeNotification(&rc);
-            layoutChangeElapsedMs = layoutChangeTimer.ElapsedMs();
         }
     }
 

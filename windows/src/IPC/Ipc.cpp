@@ -1,5 +1,5 @@
 #include "Ipc.h"
-#include "../../../vendor/MetasequoiaImeEngine/contracts/ipc_negotiation.h"
+#include "../../../engine/contracts/ipc_negotiation.h"
 #include <algorithm>
 #include <cstring>
 #include <cwctype>
@@ -10,6 +10,7 @@
 #include <mutex>
 #include <minwindef.h>
 #include <utility>
+#include <vector>
 #include <winnt.h>
 #include <winuser.h>
 #include "Globals.h"
@@ -35,7 +36,7 @@ static thread_local std::map<uint64_t, FanyImeNamedpipeDataToTsf> pendingReplies
 static thread_local std::deque<FanyImeNamedpipeDataToTsf> unsolicitedReplies;
 static thread_local uint64_t nextRequestId = 0;
 static thread_local uint64_t nextFocusSessionToken = 0;
-static thread_local const void *boundFocusStateOwner = nullptr;
+static thread_local CMetasequoiaIME *boundFocusStateOwner = nullptr;
 static thread_local bool *boundFocusResetPending = nullptr;
 static thread_local bool *boundActivationRequired = nullptr;
 static thread_local std::atomic<uint64_t> *boundExpectedWorkerFocusToken = nullptr;
@@ -44,7 +45,16 @@ static thread_local std::atomic<UINT> *boundLocalSessionResetToken = nullptr;
 static thread_local std::atomic<bool> *boundWorkerCommitReady = nullptr;
 static thread_local std::atomic<uint64_t> *boundAcknowledgedWorkerFocusToken = nullptr;
 static thread_local std::atomic<HANDLE> *boundWorkerPipeHandle = nullptr;
+static thread_local std::atomic<FanyImeTemporaryJapanese::Policy> *boundTemporaryJapanesePolicy = nullptr;
 static thread_local std::atomic<UINT> *boundWorkerPipeGeneration = nullptr;
+static thread_local HANDLE boundWorkerAckEvent = nullptr;
+static thread_local HANDLE boundWorkerPipePublishedEvent = nullptr;
+// Focused TSF document as reported with FocusFieldState
+// (FanyImeProtocol::FocusFieldAttestation). focusFieldPublishedToken is the
+// focus token the current state was last sent under; 0 means "send again".
+static thread_local uint32_t focusFieldSerial = 0;
+static thread_local bool focusFieldEditable = false;
+static thread_local uint64_t focusFieldPublishedToken = 0;
 
 /* Data size transfered from Server process */
 static const int ServerDtPipeDataSize = 512;
@@ -70,12 +80,18 @@ void ScheduleDiagnosticFlushLocked()
     {
         return;
     }
+    // A loader reference, not DllAddRef: the host can unload this TIP without asking DllCanUnloadNow, and a callback
+    // sleeping in here would then return into whatever was mapped at this address next (CS2 crashed in SDL3 that way).
+    HMODULE self = PinThisModuleForCallback();
+    if (!self)
+    {
+        return;
+    }
     diagnosticFlushScheduled = true;
-    DllAddRef();
-    if (!TrySubmitThreadpoolCallback(FlushTsfDiagnosticLogs, nullptr, nullptr))
+    if (!TrySubmitThreadpoolCallback(FlushTsfDiagnosticLogs, self, nullptr))
     {
         diagnosticFlushScheduled = false;
-        DllRelease();
+        FreeLibrary(self);
     }
 }
 
@@ -113,8 +129,10 @@ bool SendDiagnosticBatch(const FanyImeTsfDiagnosticBatchHeader &header, const st
     return writeResult && bytesWritten == frame.size();
 }
 
-void CALLBACK FlushTsfDiagnosticLogs(PTP_CALLBACK_INSTANCE, PVOID)
+void CALLBACK FlushTsfDiagnosticLogs(PTP_CALLBACK_INSTANCE instance, PVOID context)
 {
+    // Released by the thread pool after this function has fully returned.
+    FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(context));
     Sleep(DiagnosticFlushDelayMs);
 
     FanyImeTsfDiagnosticBatchHeader header;
@@ -161,7 +179,6 @@ void CALLBACK FlushTsfDiagnosticLogs(PTP_CALLBACK_INSTANCE, PVOID)
     }
     if (loggingDisabled)
     {
-        DllRelease();
         return;
     }
 
@@ -185,7 +202,6 @@ void CALLBACK FlushTsfDiagnosticLogs(PTP_CALLBACK_INSTANCE, PVOID)
             ScheduleDiagnosticFlushLocked();
         }
     }
-    DllRelease();
 }
 // These tokens fence messages that can outlive a CMetasequoiaIME instance.
 // Per-instance counters can collide after HWND/HANDLE reuse during a rapid
@@ -243,6 +259,13 @@ void PublishWorkerPipeHandleIfChanged(HANDLE workerPipe)
         boundWorkerPipeGeneration->store(NextAtomicNonzeroToken(nextWorkerPipeGeneration), std::memory_order_release);
     }
     boundWorkerPipeHandle->store(workerPipe, std::memory_order_release);
+    // The IPC worker thread sleeps while it has no pipe; without this it only
+    // noticed the new handle on its next 50 ms timeout, and the FocusSessionReady
+    // echo the first key waits for sat unread in the pipe until then.
+    if (workerPipe && boundWorkerPipePublishedEvent)
+    {
+        SetEvent(boundWorkerPipePublishedEvent);
+    }
 }
 
 inline bool IsValidPipeHandle(HANDLE hPipeHandle)
@@ -284,7 +307,7 @@ void RequestNamedpipeReconnect()
 
 bool IsValidServerReply(const FanyImeNamedpipeDataToTsf &reply)
 {
-    if (reply.msg_type > Global::DataFromServerMsgType::ProtocolMismatch)
+    if (reply.msg_type > Global::DataFromServerMsgType::MaxKnown)
     {
         return false;
     }
@@ -297,6 +320,22 @@ bool IsValidServerReply(const FanyImeNamedpipeDataToTsf &reply)
         }
     }
     return false;
+}
+
+// Keeps the cache bounded by evicting the oldest request ids, but never the
+// entry just stored: that is the reply a waiter is about to look up.
+void StorePendingReply(uint64_t requestId, const FanyImeNamedpipeDataToTsf &reply)
+{
+    pendingReplies[requestId] = reply;
+    auto oldest = pendingReplies.begin();
+    while (pendingReplies.size() > MaxPendingReplyCount)
+    {
+        if (oldest->first == requestId)
+        {
+            ++oldest;
+        }
+        oldest = pendingReplies.erase(oldest);
+    }
 }
 
 void CachePendingReply(const FanyImeNamedpipeDataToTsf &reply)
@@ -315,11 +354,7 @@ void CachePendingReply(const FanyImeNamedpipeDataToTsf &reply)
         }
         return;
     }
-    pendingReplies[reply.request_id] = reply;
-    while (pendingReplies.size() > MaxPendingReplyCount)
-    {
-        pendingReplies.erase(pendingReplies.begin());
-    }
+    StorePendingReply(reply.request_id, reply);
 }
 
 bool WriteOverlappedWithTimeout(HANDLE hPipeHandle, const void *data, DWORD size, DWORD &bytesWritten)
@@ -447,6 +482,9 @@ bool WaitForWorkerPipeReady(HANDLE hPipeHandle)
 bool WaitForProtocolReady(uint64_t requestId)
 {
     negotiatedServerCapabilities = 0;
+    // Do not clear the temporary R-mode policy here: the worker pipe registers
+    // before Main and may already hold this connection's policy. CloseNamedpipe
+    // and the worker's disconnect path clear it for a replaced Server.
     const ULONGLONG deadline = GetTickCount64() + 250;
     while (GetTickCount64() < deadline)
     {
@@ -476,9 +514,13 @@ bool WritePipeHello(HANDLE hPipeHandle, UINT pipeRole)
     DWORD bytesWritten = 0;
     if (pipeRole == FanyImePipeRole::Main)
     {
-        const auto hello =
-            FanyImeProtocol::Hello(GetPipeClientId(), NextProtocolId(nextRequestId),
-                                   FanyImeProtocol::Capabilities | FanyImeProtocol::CharacterSetShortcut);
+        const auto hello = FanyImeProtocol::Hello(
+            GetPipeClientId(), NextProtocolId(nextRequestId),
+            FanyImeProtocol::Capabilities | FanyImeProtocol::CharacterSetShortcut |
+                FanyImeProtocol::CompositionRestore | FanyImeProtocol::CaretStateIndicator |
+                FanyImeProtocol::TrilingualCycle | FanyImeProtocol::InputStateShortcuts |
+                FanyImeProtocol::TemporaryJapaneseLongVowel | FanyImeProtocol::ServerCompositionCancel |
+                FanyImeProtocol::FocusFieldAttestation | FanyImeProtocol::VoiceInsertReceipt);
         BOOL ret = WriteFile(hPipeHandle, &hello, sizeof(hello), &bytesWritten, NULL);
         // Never authorize keys from merely writing a hello. An old Server
         // without negotiation times out into the existing raw-input fallback.
@@ -601,11 +643,12 @@ bool TryOpenClientPipe(HANDLE &hPipeHandle, const wchar_t *pipeName, UINT pipeRo
 }
 } // namespace
 
-void BindNamedpipeFocusState(const void *owner, bool *focusResetPending, bool *activationRequired,
+void BindNamedpipeFocusState(CMetasequoiaIME *owner, bool *focusResetPending, bool *activationRequired,
                              std::atomic<uint64_t> *expectedWorkerFocusToken,
                              std::atomic<bool> *localSessionResetPending, std::atomic<UINT> *localSessionResetToken,
                              std::atomic<bool> *workerCommitReady, std::atomic<uint64_t> *acknowledgedWorkerFocusToken,
-                             std::atomic<HANDLE> *workerPipeHandle, std::atomic<UINT> *workerPipeGeneration)
+                             std::atomic<HANDLE> *workerPipeHandle, std::atomic<UINT> *workerPipeGeneration,
+                             std::atomic<FanyImeTemporaryJapanese::Policy> *temporaryJapanesePolicy)
 {
     boundFocusStateOwner = owner;
     boundFocusResetPending = focusResetPending;
@@ -617,6 +660,22 @@ void BindNamedpipeFocusState(const void *owner, bool *focusResetPending, bool *a
     boundAcknowledgedWorkerFocusToken = acknowledgedWorkerFocusToken;
     boundWorkerPipeHandle = workerPipeHandle;
     boundWorkerPipeGeneration = workerPipeGeneration;
+    boundTemporaryJapanesePolicy = temporaryJapanesePolicy;
+}
+
+FanyImeTemporaryJapanese::Policy GetTemporaryJapanesePolicy()
+{
+    return boundTemporaryJapanesePolicy ? boundTemporaryJapanesePolicy->load(std::memory_order_relaxed) : 0;
+}
+
+void BindNamedpipeWakeEvents(const void *owner, HANDLE workerAckEvent, HANDLE workerPipePublishedEvent)
+{
+    if (owner == nullptr || boundFocusStateOwner != owner)
+    {
+        return;
+    }
+    boundWorkerAckEvent = workerAckEvent;
+    boundWorkerPipePublishedEvent = workerPipePublishedEvent;
 }
 
 void UnbindNamedpipeFocusState(const void *owner)
@@ -635,11 +694,53 @@ void UnbindNamedpipeFocusState(const void *owner)
     boundAcknowledgedWorkerFocusToken = nullptr;
     boundWorkerPipeHandle = nullptr;
     boundWorkerPipeGeneration = nullptr;
+    boundTemporaryJapanesePolicy = nullptr;
+    boundWorkerAckEvent = nullptr;
+    boundWorkerPipePublishedEvent = nullptr;
 }
 
 bool IsNamedpipeFocusStateOwner(const void *owner)
 {
     return owner != nullptr && boundFocusStateOwner == owner;
+}
+
+// Same test as the Server's IsForegroundInputThreadClient: the foreground
+// window's thread, or the thread owning its keyboard focus (a child window
+// hosted across threads), is this one.
+bool IsCurrentThreadForegroundInput()
+{
+    const HWND foreground = GetForegroundWindow();
+    const DWORD foregroundThread = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+    if (foregroundThread == 0)
+    {
+        return false;
+    }
+    const DWORD currentThread = GetCurrentThreadId();
+    if (foregroundThread == currentThread)
+    {
+        return true;
+    }
+    GUITHREADINFO info{sizeof(info)};
+    return GetGUIThreadInfo(foregroundThread, &info) && info.hwndFocus &&
+           GetWindowThreadProcessId(info.hwndFocus, nullptr) == currentThread;
+}
+
+bool IsNamedpipeThreadFocused()
+{
+    ITfThreadMgr *threadMgr = boundFocusStateOwner ? boundFocusStateOwner->_GetThreadMgr() : nullptr;
+    if (!threadMgr)
+    {
+        return false;
+    }
+    BOOL focused = FALSE;
+    if (SUCCEEDED(threadMgr->IsThreadFocus(&focused)))
+    {
+        return focused != FALSE;
+    }
+    // A host that cannot report TSF focus must neither stay offline forever
+    // nor let a windowless process (headless Chromium started in the
+    // background) take over the Server. Ask Win32 instead.
+    return IsCurrentThreadForegroundInput();
 }
 
 UINT BeginNamedpipeLocalSessionReset()
@@ -905,6 +1006,10 @@ int CloseIpc()
 int CloseNamedpipe()
 {
     negotiatedServerCapabilities = 0;
+    // A new Main registration is a new Server session; it learns the state again.
+    focusFieldPublishedToken = 0;
+    if (boundTemporaryJapanesePolicy)
+        boundTemporaryJapanesePolicy->store(0, std::memory_order_relaxed);
     ClosePipeHandleIfValid(hPipe);
     ClosePipeHandleIfValid(hFromServerPipe);
     ClosePipeHandleIfValid(hToTsfWorkerThreadPipe);
@@ -922,6 +1027,128 @@ bool SupportsCharacterSetShortcut()
 {
     return hPipe && hPipe != INVALID_HANDLE_VALUE &&
            (negotiatedServerCapabilities & FanyImeProtocol::CharacterSetShortcut) != 0;
+}
+
+bool SupportsCompositionRestore()
+{
+    return hPipe && hPipe != INVALID_HANDLE_VALUE &&
+           (negotiatedServerCapabilities & FanyImeProtocol::CompositionRestore) != 0;
+}
+
+bool UsesHorizontalArrowSelection()
+{
+    return Global::HorizontalArrowSelectionEnabled.load(std::memory_order_relaxed) && !Global::IsUiLessMode() &&
+           SupportsCompositionRestore();
+}
+
+bool UsesDirectHelpcodeEndTrigger()
+{
+    return Global::DirectHelpcodeEndTriggerKeys.load(std::memory_order_relaxed) != 0 && !Global::IsUiLessMode() &&
+           SupportsCompositionRestore();
+}
+
+bool UsesPagingHelpcodeTrigger()
+{
+    return Global::PagingHelpcodeKeys.load(std::memory_order_relaxed) != 0 && !Global::IsUiLessMode() &&
+           SupportsCompositionRestore();
+}
+
+bool SupportsCaretStateIndicator()
+{
+    return hPipe && hPipe != INVALID_HANDLE_VALUE &&
+           (negotiatedServerCapabilities & FanyImeProtocol::CaretStateIndicator) != 0;
+}
+
+bool SupportsTrilingualCycle()
+{
+    return hPipe && hPipe != INVALID_HANDLE_VALUE &&
+           (negotiatedServerCapabilities & FanyImeProtocol::TrilingualCycle) != 0;
+}
+
+bool SupportsInputStateShortcuts()
+{
+    return hPipe && hPipe != INVALID_HANDLE_VALUE &&
+           (negotiatedServerCapabilities & FanyImeProtocol::InputStateShortcuts) != 0;
+}
+
+bool SendToNamedpipe(bool *deliveryAmbiguous);
+
+bool SupportsFocusFieldAttestation()
+{
+    return hPipe && hPipe != INVALID_HANDLE_VALUE &&
+           (negotiatedServerCapabilities & FanyImeProtocol::FocusFieldAttestation) != 0;
+}
+
+void SendVoiceInsertReceipt(std::uint64_t receipt, bool accepted)
+{
+    if (!IsValidPipeHandle(hPipe) || (negotiatedServerCapabilities & FanyImeProtocol::VoiceInsertReceipt) == 0 ||
+        receipt == 0)
+        return;
+    // A receipt describes a finished edit, even if focus has since moved.
+    // Send it only on the existing nonblocking Main pipe. A missing receipt
+    // falls back to the card, so never activate another focus or reconnect here.
+    FanyImeNamedpipeData packet{};
+    packet.client_id = GetPipeClientId();
+    packet.event_type = FanyImePipeEventType::VoiceInsertReceipt;
+    packet.request_id = receipt;
+    packet.keycode = accepted ? 1u : 0u;
+    DWORD written = 0;
+    const BOOL writeOk = WriteFile(hPipe, &packet, sizeof(packet), &written, nullptr);
+    if (writeOk && written == sizeof(packet))
+    {
+        return;
+    }
+    // Same policy as SendToNamedpipe: a failed Main write leaves the transport
+    // ambiguous, so drop it and let the reconnect timer rebuild the session.
+    // Closing Main also tells the Server no receipt will come.
+    QueueTsfDiagnosticLog(fmt::format(L"[msime][ipc] voice-receipt write failed ok={} bytes={} gle={}", writeOk ? 1 : 0,
+                                      written, writeOk ? 0UL : static_cast<unsigned long>(GetLastError())));
+    ClosePipeHandleIfValid(hPipe);
+    RequestNamedpipeReconnect();
+}
+
+void FlushNamedpipeFocusField()
+{
+    // Only into a session that is already fenced: the exact focus token is
+    // activated and acknowledged. Activation itself calls this once the
+    // acknowledgement arrived, so a pending activation loses nothing here.
+    if (!SupportsFocusFieldAttestation() || !Global::g_connected || IsLocalSessionResetPending() ||
+        (boundFocusResetPending && *boundFocusResetPending) || (boundActivationRequired && *boundActivationRequired) ||
+        !boundExpectedWorkerFocusToken || !IsExpectedWorkerFocusAcknowledged())
+    {
+        return;
+    }
+    const uint64_t token = boundExpectedWorkerFocusToken->load(std::memory_order_acquire);
+    if (token == 0 || token == focusFieldPublishedToken)
+    {
+        return;
+    }
+    // Callers may have staged another packet's payload in the shared buffer.
+    const FanyImeNamedpipeData staged = namedpipeData;
+    namedpipeData = {};
+    namedpipeData.event_type = FanyImePipeEventType::FocusFieldState;
+    namedpipeData.request_id = token;
+    namedpipeData.keycode = focusFieldEditable ? 1u : 0u;
+    namedpipeData.modifiers_down = focusFieldSerial;
+    // Marked before the write: a failed write reconnects, and the reconnect's
+    // activation publishes again with its own token.
+    focusFieldPublishedToken = token;
+    SendToNamedpipe(nullptr);
+    namedpipeData = staged;
+}
+
+void UpdateNamedpipeFocusField(bool editable, bool newField)
+{
+    if (newField)
+    {
+        ++focusFieldSerial;
+    }
+    if (newField || editable != focusFieldEditable)
+    {
+        focusFieldEditable = editable;
+        focusFieldPublishedToken = 0;
+    }
+    FlushNamedpipeFocusField();
 }
 
 HANDLE GetToTsfWorkerThreadNamedpipe()
@@ -1007,9 +1234,9 @@ int WriteDataToNamedPipe(              //
     return 0;
 }
 
-KeyEventSendResult SendKeyEventToUIProcess(uint64_t *requestId)
+KeyEventSendResult SendKeyEventToUIProcess(uint64_t *requestId, unsigned inputStateAction)
 {
-    return SendKeyEventToUIProcessViaNamedPipe(requestId);
+    return SendKeyEventToUIProcessViaNamedPipe(requestId, inputStateAction);
 }
 
 void DebugTsfKeyLatency(const wchar_t *stage, uint64_t requestId, double elapsedMs, HRESULT result)
@@ -1072,11 +1299,65 @@ void DebugTsfIssue47(const wchar_t *stage, uint64_t requestId, UINT code, WCHAR 
     const std::wstring message =
         fmt::format(L"[msime][issue47] seq={} stage={} request={} vk=0x{:02X} wch=U+{:04X} key={} "
                     L"key_class={} category={} function={} eaten={} composing={} buffer_len={} "
-                    L"result=0x{:08X} correlation={} process={}\n",
+                    L"result=0x{:08X} correlation={} uiless={} process={}\n",
                     sequence, stage, requestId, code, static_cast<unsigned int>(wch), keyText, keyClass, category,
                     function, eaten, composing ? 1 : 0, virtualKeyLength, static_cast<unsigned long>(result),
-                    correlationToken, Global::current_process_name.empty() ? L"unknown" : Global::current_process_name);
+                    correlationToken, Global::IsUiLessMode() ? 1 : 0,
+                    Global::current_process_name.empty() ? L"unknown" : Global::current_process_name);
     QueueTsfDiagnosticLog(message);
+}
+
+namespace
+{
+std::wstring DescribeWindowForDiagnostic(HWND hwnd)
+{
+    if (!hwnd)
+    {
+        return L"null";
+    }
+    WCHAR className[128] = {};
+    GetClassNameW(hwnd, className, ARRAYSIZE(className));
+    RECT rect{};
+    GetWindowRect(hwnd, &rect);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    return fmt::format(L"{:#x}[{} pid={} visible={} rect=({},{},{},{})]", reinterpret_cast<uintptr_t>(hwnd), className,
+                       pid, IsWindowVisible(hwnd) ? 1 : 0, rect.left, rect.top, rect.right, rect.bottom);
+}
+} // namespace
+
+void QueueTsfHostWindowDiagnostic(_In_z_ const wchar_t *event, const std::wstring &detail)
+{
+    if (!Global::TsfDiagnosticLogEnabled.load(std::memory_order_relaxed))
+    {
+        return;
+    }
+    GUITHREADINFO gui{};
+    gui.cbSize = sizeof(gui);
+    const BOOL haveGui = GetGUIThreadInfo(GetCurrentThreadId(), &gui);
+    QueueTsfDiagnosticLog(fmt::format(
+        L"[host-window] {} {} process={} fg={} focus={} active={} caret_hwnd={} caret=({},{},{},{}) gui_flags={:#x}",
+        event, detail, Global::current_process_name, DescribeWindowForDiagnostic(GetForegroundWindow()),
+        DescribeWindowForDiagnostic(haveGui ? gui.hwndFocus : nullptr),
+        DescribeWindowForDiagnostic(haveGui ? gui.hwndActive : nullptr),
+        DescribeWindowForDiagnostic(haveGui ? gui.hwndCaret : nullptr), gui.rcCaret.left, gui.rcCaret.top,
+        gui.rcCaret.right, gui.rcCaret.bottom, gui.flags));
+}
+
+void QueueNamedpipeFocusGateDiagnostic(bool allowed)
+{
+    if (!Global::TsfDiagnosticLogEnabled.load(std::memory_order_relaxed))
+    {
+        return;
+    }
+    // Both signals, so a host where TSF and Win32 disagree shows up in the log.
+    ITfThreadMgr *threadMgr = boundFocusStateOwner ? boundFocusStateOwner->_GetThreadMgr() : nullptr;
+    BOOL focused = FALSE;
+    const HRESULT hr = threadMgr ? threadMgr->IsThreadFocus(&focused) : E_POINTER;
+    QueueTsfDiagnosticLog(fmt::format(L"[focus-gate] activation={} tsf_hr={:#x} tsf_focus={} win32_foreground={} "
+                                      L"process={}",
+                                      allowed ? L"sent" : L"deferred", static_cast<uint32_t>(hr), focused != FALSE,
+                                      IsCurrentThreadForegroundInput(), Global::current_process_name));
 }
 
 void QueueTsfDiagnosticLog(const std::wstring &line)
@@ -1159,14 +1440,28 @@ bool SendToNamedpipe(bool *deliveryAmbiguous = nullptr)
                                    packet.event_type == FanyImePipeEventType::ClientActivated ||
                                    packet.event_type == FanyImePipeEventType::ClientDeactivated ||
                                    packet.event_type == FanyImePipeEventType::ClientSuspended;
+    // FlushNamedpipeFocusField checks the fenced session itself and runs from
+    // inside Ensure...; going through the barrier again would re-enter it.
+    const bool barrierCheckedByCaller = packet.event_type == FanyImePipeEventType::FocusFieldState;
+    if (barrierCheckedByCaller && !IsValidPipeHandle(hPipe))
+    {
+        return false;
+    }
 
     // Tell Server never to raise an IME HWND for UILess hosts (games / fullscreen).
     if (Global::IsUiLessMode() && (packet.event_type == FanyImePipeEventType::KeyEvent ||
+                                   packet.event_type == FanyImePipeEventType::InputStateAction ||
                                    packet.event_type == FanyImePipeEventType::ShowCandidateWnd ||
                                    packet.event_type == FanyImePipeEventType::MoveCandidateWnd ||
                                    packet.event_type == FanyImePipeEventType::HideCandidateWnd))
     {
         packet.modifiers_down |= FanyImePipeFlags::UiLess;
+    }
+    if ((packet.event_type == FanyImePipeEventType::KeyEvent ||
+         packet.event_type == FanyImePipeEventType::InputStateAction) &&
+        Global::SensitiveInputField && Global::AiContextUploadEnabled.load(std::memory_order_relaxed))
+    {
+        packet.modifiers_down |= FanyImePipeFlags::SensitiveField;
     }
     if (packet.event_type == FanyImePipeEventType::ClientActivated && Global::HostUiLessMode)
     {
@@ -1178,7 +1473,7 @@ bool SendToNamedpipe(bool *deliveryAmbiguous = nullptr)
     // token activation, and the worker's FocusSessionReady echo. Preserve the
     // staged packet because Ensure... emits lifecycle packets through this
     // same thread-local buffer.
-    if (!isLifecyclePacket)
+    if (!isLifecyclePacket && !barrierCheckedByCaller)
     {
         if (!Global::g_connected || !EnsureNamedpipeFocusSessionActivated())
         {
@@ -1215,10 +1510,15 @@ bool SendToNamedpipe(bool *deliveryAmbiguous = nullptr)
     }
 
     DWORD bytesWritten = 0;
-    if (WriteFile(hPipe, &packet, sizeof(packet), &bytesWritten, nullptr) && bytesWritten == sizeof(packet))
+    const BOOL writeOk = WriteFile(hPipe, &packet, sizeof(packet), &bytesWritten, nullptr);
+    if (writeOk && bytesWritten == sizeof(packet))
     {
         return true;
     }
+    // PIPE_NOWAIT reports a full inbound quota as success with zero bytes.
+    QueueTsfDiagnosticLog(fmt::format(L"[msime][ipc] main-pipe write failed event_type={} ok={} bytes={} gle={}",
+                                      packet.event_type, writeOk ? 1 : 0, bytesWritten,
+                                      writeOk ? 0UL : static_cast<unsigned long>(GetLastError())));
 
     // Delivery is ambiguous after any failed write. Never replay an old
     // activation token, key, status, or UI command on a replacement Main.
@@ -1233,42 +1533,137 @@ bool SendToNamedpipe(bool *deliveryAmbiguous = nullptr)
     return false;
 }
 
-/**
- * @brief Clear namedpipe data if exists, cause sometimes there may be some useless data sent by last key event from
- * server
- *
- */
-void ClearNamedpipeDataIfExists(bool force)
-{
-    // Request IDs make destructive draining both unnecessary and incorrect:
-    // an async edit session may still own any frame currently in this pipe.
-    // Mismatched replies are retained by TryReadData... in pendingReplies.
-    if (force)
-    {
-        // Compatibility path for Server-initiated candidate clicks: legacy
-        // Server builds deliver the same candidate both on the worker pipe and
-        // as one unsolicited (request_id == 0) reply. The worker payload has
-        // already been consumed by the caller, so discard exactly that one
-        // duplicate. TryRead caches every nonzero request reply it encounters
-        // and ignores PipeReady, preserving all edit-session-owned frames.
-        (void)TryReadDataFromServerPipeWithTimeout(FANY_IME_UNSOLICITED_REQUEST_ID);
-    }
-}
-
-/**
- * @brief Try to read selected candiate string data from server pipe with timeout
- *
- * @return struct FanyImeNamedpipeDataToTsf*
- */
-struct FanyImeNamedpipeDataToTsf *TryReadDataFromServerPipeWithTimeout(uint64_t expectedRequestId)
-{
-    return TryReadDataFromServerPipeWithTimeout(expectedRequestId, true);
-}
+static struct FanyImeNamedpipeDataToTsf *TryReadDataFromServerPipeWithDeadline(uint64_t expectedRequestId,
+                                                                               bool abortTransportOnTimeout,
+                                                                               DWORD timeoutMs, bool *notReady);
 
 struct FanyImeNamedpipeDataToTsf *TryReadDataFromServerPipeWithTimeout(uint64_t expectedRequestId,
                                                                        bool abortTransportOnTimeout)
 {
-    constexpr int timeoutMs = 50;
+    return TryReadDataFromServerPipeWithDeadline(expectedRequestId, abortTransportOnTimeout, 50, nullptr);
+}
+
+// True when a slice has something to consume right now: a cached reply, a
+// frame waiting in the pipe, or a state only the read path can report (no
+// request id, no pipe, a dead pipe). False means the read would only block.
+static bool HasCommitReplyToRead(uint64_t expectedRequestId)
+{
+    if (expectedRequestId == FANY_IME_NO_REQUEST_ID || pendingReplies.count(expectedRequestId) != 0 ||
+        !IsValidPipeHandle(hFromServerPipe))
+    {
+        return true;
+    }
+    // The reply pipe has no read outstanding between slices, so this is the
+    // same nonblocking probe TryOpenClientPipe uses.
+    DWORD bytesAvailable = 0;
+    return !PeekNamedPipe(hFromServerPipe, nullptr, 0, nullptr, &bytesAvailable, nullptr) || bytesAvailable != 0;
+}
+
+CommitReplyWaitStatus TryReadCommitReplyFromServerPipe(uint64_t expectedRequestId, DWORD blockingWaitMs,
+                                                       _Out_ struct FanyImeNamedpipeDataToTsf **reply)
+{
+    *reply = nullptr;
+
+    if (blockingWaitMs != 0)
+    {
+        // Nothing can re-run this session, so it waits the bounded single shot.
+        // Without a notReady out-parameter the read path always yields a frame:
+        // the reply, or TransportUnavailable for a timeout or a real failure.
+        struct FanyImeNamedpipeDataToTsf *fetched = TryReadDataFromServerPipeWithDeadline(
+            expectedRequestId, /*abortTransportOnTimeout=*/true, blockingWaitMs, nullptr);
+        *reply = fetched;
+        return fetched->msg_type == Global::DataFromServerMsgType::TransportUnavailable
+                   ? CommitReplyWaitStatus::Transport
+                   : CommitReplyWaitStatus::Ready;
+    }
+
+    // Same nonblocking probe a slice uses: only read when there is something to
+    // consume, or a state only the read path can report (a request id that can
+    // never be paired, a missing or dead pipe). A healthy pipe with nothing in
+    // it is NotReady — a session must not wait on the host UI thread.
+    if (!HasCommitReplyToRead(expectedRequestId))
+    {
+        return CommitReplyWaitStatus::NotReady;
+    }
+
+    bool notReady = true;
+    struct FanyImeNamedpipeDataToTsf *fetched =
+        TryReadDataFromServerPipeWithDeadline(expectedRequestId, /*abortTransportOnTimeout=*/true, 0, &notReady);
+    // With notReady set, the read path returns null only at its cooperative
+    // boundaries (nothing readable, or only other requests' frames consumed
+    // before the zero-length deadline). Every real failure still comes back as a
+    // TransportUnavailable frame, so a broken pipe keeps its full reset.
+    if (fetched == nullptr)
+    {
+        return CommitReplyWaitStatus::NotReady;
+    }
+
+    *reply = fetched;
+    return fetched->msg_type == Global::DataFromServerMsgType::TransportUnavailable ? CommitReplyWaitStatus::Transport
+                                                                                    : CommitReplyWaitStatus::Ready;
+}
+
+CommitReplyWaitStatus TryReadCommitReplySlice(uint64_t expectedRequestId, ULONGLONG deadlineTick,
+                                              struct FanyImeNamedpipeDataToTsf **reply)
+{
+    constexpr ULONGLONG kWindowMs = FANY_IME_COMMIT_REPLY_TIMEOUT_MS;
+
+    *reply = nullptr;
+    // A slice never blocks the host UI thread: it reads only what is already
+    // in the pipe (zero read timeout) and otherwise yields at once. The timer
+    // between slices is what spaces the polls out.
+    bool notReady = true;
+    struct FanyImeNamedpipeDataToTsf *fetched = nullptr;
+    if (HasCommitReplyToRead(expectedRequestId))
+    {
+        notReady = false;
+        fetched =
+            TryReadDataFromServerPipeWithDeadline(expectedRequestId, /*abortTransportOnTimeout=*/true, 0, &notReady);
+    }
+    if (!notReady)
+    {
+        *reply = fetched;
+        return fetched->msg_type == Global::DataFromServerMsgType::TransportUnavailable
+                   ? CommitReplyWaitStatus::Transport
+                   : CommitReplyWaitStatus::Ready;
+    }
+
+    if (GetTickCount64() < deadlineTick)
+    {
+        return CommitReplyWaitStatus::NotReady;
+    }
+
+    // The total window is over with no reply. The request was delivered, so the
+    // Server may already have committed the selection: take exactly the
+    // transport reset a single blocking miss always took.
+    const ULONGLONG startedAt = deadlineTick >= kWindowMs ? deadlineTick - kWindowMs : 0;
+    DebugTsfKeyLatency(L"reply-id-timeout", expectedRequestId, static_cast<double>(GetTickCount64() - startedAt),
+                       HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+    ClosePipeHandleIfValid(hFromServerPipe);
+    RequestNamedpipeReconnect();
+    transportUnavailableReply = {};
+    transportUnavailableReply.msg_type = Global::DataFromServerMsgType::TransportUnavailable;
+    *reply = &transportUnavailableReply;
+    return CommitReplyWaitStatus::Transport;
+}
+
+void CacheCommitReplyForEditSession(uint64_t expectedRequestId, const struct FanyImeNamedpipeDataToTsf &reply)
+{
+    if (expectedRequestId == FANY_IME_UNSOLICITED_REQUEST_ID || expectedRequestId == FANY_IME_NO_REQUEST_ID ||
+        reply.msg_type == Global::DataFromServerMsgType::PipeReady ||
+        FanyImeProtocol::IsNegotiationReply(reply.msg_type))
+    {
+        return;
+    }
+    // Keyed by the request the session asked for, and never the entry evicted
+    // to keep the cache bounded.
+    StorePendingReply(expectedRequestId, reply);
+}
+
+static struct FanyImeNamedpipeDataToTsf *TryReadDataFromServerPipeWithDeadline(uint64_t expectedRequestId,
+                                                                               bool abortTransportOnTimeout,
+                                                                               DWORD timeoutMs, bool *notReady)
+{
     PerfTimer replyWaitTimer;
 
     auto transportUnavailable = []() {
@@ -1325,6 +1720,14 @@ struct FanyImeNamedpipeDataToTsf *TryReadDataFromServerPipeWithTimeout(uint64_t 
             hFromServerPipe, &namedpipeDataFromServer, sizeof(namedpipeDataFromServer), remainingMs, bytesRead);
         if (readResult == OverlappedReadResult::TimedOut)
         {
+            if (notReady)
+            {
+                // A cooperative commit poll: this slice ended with no reply,
+                // but the pipe is healthy and the total window is not over.
+                // Leave the pipe, the reply cache and the composition alone.
+                *notReady = true;
+                return nullptr;
+            }
             DebugTsfKeyLatency(L"reply-wait-timeout", expectedRequestId, replyWaitTimer.ElapsedMs(),
                                HRESULT_FROM_WIN32(ERROR_TIMEOUT));
             if (!abortTransportOnTimeout)
@@ -1387,6 +1790,13 @@ struct FanyImeNamedpipeDataToTsf *TryReadDataFromServerPipeWithTimeout(uint64_t 
     // Server may already have committed a selection, so preserving local
     // composition would split the two state machines. Treat this exactly like
     // a broken transport and schedule a tokenized reset plus local cancel.
+    if (notReady)
+    {
+        // Same as the read-timeout above: a cooperative slice boundary, not a
+        // failure. The reply cache was updated, the pipe stays up.
+        *notReady = true;
+        return nullptr;
+    }
     if (!abortTransportOnTimeout)
     {
         DebugTsfKeyLatency(L"reply-soft-miss", expectedRequestId, replyWaitTimer.ElapsedMs(), S_FALSE);
@@ -1397,18 +1807,6 @@ struct FanyImeNamedpipeDataToTsf *TryReadDataFromServerPipeWithTimeout(uint64_t 
     ClosePipeHandleIfValid(hFromServerPipe);
     RequestNamedpipeReconnect();
     return transportUnavailable();
-}
-
-/**
- * @brief Read data sent by server
- *
- * TODO: Cancel when time exceed, we should set a timeout
- *
- * @return struct FanyImeNamedpipeDataToTsf*
- */
-struct FanyImeNamedpipeDataToTsf *ReadDataFromServerViaNamedPipe(uint64_t expectedRequestId)
-{
-    return TryReadDataFromServerPipeWithTimeout(expectedRequestId);
 }
 
 /**
@@ -1446,14 +1844,16 @@ bool SendToAuxNamedpipe(const std::wstring &pipeData, bool waitForAcknowledgemen
         return false;
     }
     DWORD bytesWritten = 0;
-    BOOL ret = WriteFile(                    //
-        hAuxPipe,                            //
-        pipeData.c_str(),                    //
-        pipeData.length() * sizeof(wchar_t), //
-        &bytesWritten,                       //
-        NULL                                 //
+    // The payload is a single control message, orders of magnitude below DWORD range.
+    const DWORD bytesToWrite = static_cast<DWORD>(pipeData.length() * sizeof(wchar_t));
+    BOOL ret = WriteFile( //
+        hAuxPipe,         //
+        pipeData.c_str(), //
+        bytesToWrite,     //
+        &bytesWritten,    //
+        NULL              //
     );
-    const bool sent = ret && bytesWritten == pipeData.length() * sizeof(wchar_t);
+    const bool sent = ret && bytesWritten == bytesToWrite;
     if (!sent || !waitForAcknowledgement)
     {
         CloseHandle(hAuxPipe);
@@ -1496,7 +1896,7 @@ bool SendToAuxNamedpipe(const std::wstring &pipeData, bool waitForAcknowledgemen
  *   2: FanyShowCandidateWndEvent
  *   3: FanyMoveCandidateWndEvent
  */
-KeyEventSendResult SendKeyEventToUIProcessViaNamedPipe(uint64_t *requestId)
+KeyEventSendResult SendKeyEventToUIProcessViaNamedPipe(uint64_t *requestId, unsigned inputStateAction)
 {
     if (requestId)
     {
@@ -1527,7 +1927,10 @@ KeyEventSendResult SendKeyEventToUIProcessViaNamedPipe(uint64_t *requestId)
     const uint64_t newRequestId = NextProtocolId(nextRequestId);
     namedpipeData = keyPacket;
     namedpipeData.request_id = newRequestId;
-    namedpipeData.event_type = FanyImePipeEventType::KeyEvent;
+    namedpipeData.event_type =
+        inputStateAction ? FanyImePipeEventType::InputStateAction : FanyImePipeEventType::KeyEvent;
+    if (inputStateAction)
+        namedpipeData.keycode = inputStateAction;
     bool deliveryAmbiguous = false;
     if (!SendToNamedpipe(&deliveryAmbiguous))
     {
@@ -1549,6 +1952,16 @@ int SendHideCandidateWndEventToUIProcessViaNamedPipe()
     return 0;
 }
 
+int SendHideCaretStateEventToUIProcessViaNamedPipe()
+{
+    if (!SupportsCaretStateIndicator())
+        return 0;
+    namedpipeData = {};
+    namedpipeData.event_type = FanyImePipeEventType::HideCaretState;
+    SendToNamedpipe();
+    return 0;
+}
+
 int SendShowCandidateWndEventToUIProcessViaNamedPipe()
 {
     // CandidateListUIPresenter stages the text/caret payload immediately
@@ -1556,9 +1969,7 @@ int SendShowCandidateWndEventToUIProcessViaNamedPipe()
     // fields for this logical event.
     namedpipeData.request_id = 0;
     namedpipeData.event_type = FanyImePipeEventType::ShowCandidateWnd;
-    SendToNamedpipe();
-
-    return 0;
+    return SendToNamedpipe() ? 0 : -1;
 }
 
 int SendMoveCandidateWndEventToUIProcessViaNamedPipe()
@@ -1566,9 +1977,7 @@ int SendMoveCandidateWndEventToUIProcessViaNamedPipe()
     // The caller has already staged the new caret point in namedpipeData.
     namedpipeData.request_id = 0;
     namedpipeData.event_type = FanyImePipeEventType::MoveCandidateWnd;
-    SendToNamedpipe();
-
-    return 0;
+    return SendToNamedpipe() ? 0 : -1;
 }
 
 int SendLangbarRightClickEventToUIProcessViaNamedPipe(const RECT *prcArea)
@@ -1696,9 +2105,25 @@ bool EnsureNamedpipeFocusSessionActivated()
         {
             if (IsExpectedWorkerFocusAcknowledged())
             {
+                FlushNamedpipeFocusField();
                 return true;
             }
             break;
+        }
+
+        // Every activation path ends here, including a TIP that has just been
+        // activated in a process started in the background (headless Chromium
+        // under Playwright, WebView2 before its window shows) and ordinary
+        // background packets. Only the TSF thread that currently owns input
+        // focus may replace the Server's active client and composition. Keep
+        // pending activation intact until thread focus returns; this is not a
+        // failure of the transport. Already acknowledged sessions may still
+        // clean up.
+        const bool threadFocused = IsNamedpipeThreadFocused();
+        QueueNamedpipeFocusGateDiagnostic(threadFocused);
+        if (!threadFocused)
+        {
+            return false;
         }
 
         const uint64_t token =
@@ -1707,6 +2132,9 @@ bool EnsureNamedpipeFocusSessionActivated()
         {
             return false;
         }
+        // Every activation starts a fresh record on the Server; report the
+        // focused field again once the worker acknowledged this token.
+        focusFieldPublishedToken = 0;
         if (IsLocalSessionResetPending())
         {
             return false;
@@ -1731,7 +2159,7 @@ bool EnsureNamedpipeFocusSessionActivated()
     if (boundWorkerCommitReady)
     {
         const ULONGLONG deadline = GetTickCount64() + 150;
-        while (GetTickCount64() < deadline)
+        for (;;)
         {
             if (IsLocalSessionResetPending())
             {
@@ -1739,9 +2167,26 @@ bool EnsureNamedpipeFocusSessionActivated()
             }
             if (IsExpectedWorkerFocusAcknowledged())
             {
+                FlushNamedpipeFocusField();
                 return true;
             }
-            Sleep(1);
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline)
+            {
+                break;
+            }
+            // Block until the IPC worker records the acknowledgement. Sleep(1)
+            // rounds up to a timer tick (~15.6 ms by default), so every focus
+            // change paid a tick even though the echo arrives in well under a
+            // millisecond. The check above runs after every wake-up and the
+            // worker signals after its release stores, so a wake-up cannot be
+            // lost; a stale signal only costs one more pass. Like Sleep, this
+            // wait does not pump messages, so no TSF callback can re-enter here.
+            if (!boundWorkerAckEvent ||
+                WaitForSingleObject(boundWorkerAckEvent, static_cast<DWORD>(deadline - now)) == WAIT_FAILED)
+            {
+                Sleep(1);
+            }
         }
         MarkNamedpipeSessionDirty();
     }
@@ -1787,35 +2232,27 @@ int SendIMEDeactivationEventToUIProcessViaNamedPipe()
     return 0;
 }
 
-int SendIMESwitchEventToUIProcessViaNamedPipe(UINT uImeStatus)
+int SendCaretStateSwitchEventToUIProcessViaNamedPipe(UINT eventType, bool enabled, POINT anchor, UINT trigger,
+                                                     bool capsLockEnabled, bool imeOpen)
 {
+    // The opcodes predate the badge; a Server that did not acknowledge the
+    // capability would apply them as toolbar state instead.
+    if (!SupportsCaretStateIndicator())
+        return 0;
     namedpipeData = {};
-    namedpipeData.event_type = FanyImePipeEventType::IMESwitch;
-    /* 利用其他的字段，把 IME 的中英状态传递过去 */
-    namedpipeData.keycode = uImeStatus;
+    namedpipeData.event_type = eventType;
+    namedpipeData.keycode = enabled ? 1u : 0u;
+    if (eventType == FanyImePipeEventType::IMESwitch)
+    {
+        namedpipeData.wch = static_cast<decltype(namedpipeData.wch)>(trigger);
+        namedpipeData.modifiers_down = FanyImePipeFlags::EncodeImeSwitchCapsLockSnapshot(capsLockEnabled);
+    }
+    else if (eventType == FanyImePipeEventType::PuncSwitch)
+    {
+        namedpipeData.wch = imeOpen ? 1 : 0;
+    }
+    namedpipeData.point[0] = anchor.x;
+    namedpipeData.point[1] = anchor.y;
     SendToNamedpipe();
-
-    return 0;
-}
-
-int SendPuncSwitchEventToUIProcessViaNamedPipe(BOOL isPunc)
-{
-    namedpipeData = {};
-    namedpipeData.event_type = FanyImePipeEventType::PuncSwitch;
-    /* 利用其他的字段，把标点符号的中英状态传递过去 */
-    namedpipeData.keycode = isPunc;
-    SendToNamedpipe();
-
-    return 0;
-}
-
-int SendDoubleSingleByteSwitchEventToUIProcessViaNamedPipe(BOOL isDoubleSingleByte)
-{
-    namedpipeData = {};
-    namedpipeData.event_type = FanyImePipeEventType::DoubleSingleByteSwitch;
-    /* 利用其他的字段，把全角/半角的状态传递过去 */
-    namedpipeData.keycode = isDoubleSingleByte;
-    SendToNamedpipe();
-
     return 0;
 }

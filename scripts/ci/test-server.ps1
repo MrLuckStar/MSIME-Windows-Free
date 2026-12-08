@@ -6,18 +6,17 @@ param(
 $ErrorActionPreference = 'Stop'
 $automationRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $server = (Resolve-Path $ServerRoot).Path
-# The helpcodes moved into the engine, so the gitlink that pins the contracts pins the tables too.
-# verify-contracts is what keeps that gitlink and the lock from drifting apart.
-$helpcodes = Join-Path $automationRoot 'vendor/MetasequoiaImeEngine/helpcode/helpcodes'
+# The helpcodes live in the engine, which is a directory of this repository, so the commit under
+# test pins the tables and there is no gitlink left for the lock to drift away from. A missing
+# directory here is an incomplete checkout rather than an uninitialized submodule.
+$helpcodes = Join-Path $automationRoot 'engine/helpcode/helpcodes'
 if (-not (Test-Path -LiteralPath $helpcodes -PathType Container)) {
-    throw "Helpcodes not found at $helpcodes; run git submodule update --init"
+    throw "Helpcodes not found at $helpcodes; the engine is vendored in-tree, so this is an incomplete checkout"
 }
-python (Join-Path $automationRoot 'scripts/product_lock.py') verify-contracts $automationRoot
-# A non-zero exit also covers git or python failing outright, which reads nothing
-# like a contract mismatch. Point at the output instead of naming a cause.
-if ($LASTEXITCODE -ne 0) { throw "verify-contracts exited $LASTEXITCODE; see the output above" }
-python (Join-Path $automationRoot 'scripts/product_lock.py') verify-checkout engine (Join-Path $automationRoot 'vendor/MetasequoiaImeEngine')
-if ($LASTEXITCODE -ne 0) { throw 'The Engine checkout does not match the product lock' }
+$radical = Join-Path $automationRoot 'engine/radical/decomposition.txt'
+if (-not (Test-Path -LiteralPath $radical -PathType Leaf)) {
+    throw "Radical decomposition table not found at $radical; the engine is vendored in-tree, so this is an incomplete checkout"
+}
 python (Join-Path $automationRoot 'scripts/product_lock.py') fetch-dictionaries --staging-root $StagingRoot
 if ($LASTEXITCODE -ne 0) { throw 'Could not provision locked dictionaries' }
 $verified = (Resolve-Path (Join-Path $StagingRoot 'MetasequoiaImeDict/out')).Path
@@ -28,6 +27,9 @@ $data = Join-Path $env:LOCALAPPDATA 'metasequoiaime'
 New-Item -ItemType Directory -Force -Path $data | Out-Null
 Copy-Item (Join-Path $verified '*') -Destination $data -Force
 Copy-Item $helpcodes -Destination $data -Recurse -Force
+# U 模式的拆字表按 assets 清单的 radical/decomposition.txt 相对路径部署。
+New-Item -ItemType Directory -Force -Path (Join-Path $data 'radical') | Out-Null
+Copy-Item $radical -Destination (Join-Path $data 'radical') -Force
 Copy-Item (Join-Path $server 'assets/tables/*') -Destination $data -Force
 Copy-Item (Join-Path $server 'assets/config/config.toml') -Destination $data -Force
 $env:METASEQUOIA_IME_DATA_DIR = $data

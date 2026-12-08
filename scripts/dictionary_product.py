@@ -1,7 +1,7 @@
 """Public build-time dictionary product validation (Python standard library only).
 
-Consumers may vendor this file from their pinned Engine contract. CI must compare
-vendored bytes with that gitlink. Lock-file digests remain the trust anchor; this
+Consumers vendor this file from the engine's contract directory. CI must compare
+the vendored bytes with this copy. Lock-file digests remain the trust anchor; this
 validator additionally checks format/profile compatibility and selected payloads.
 """
 import hashlib

@@ -1,5 +1,6 @@
 #include "custom_translation.h"
 
+#include "utils/network_proxy.h"
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -124,6 +125,7 @@ std::vector<std::string> TextTranslateBatch(const Config &config, const std::vec
     }
 
     curl_easy_setopt(curl, CURLOPT_URL, config.endpoint.c_str());
+    NetworkProxy::ApplyToCurl(curl);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteResponse);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, kTimeoutMs);
@@ -134,7 +136,10 @@ std::vector<std::string> TextTranslateBatch(const Config &config, const std::vec
     for (size_t i = 0; i < texts.size(); ++i)
     {
         if (std::chrono::steady_clock::now() - started >= kBatchBudget)
+        {
+            results.resize(i);
             break;
+        }
         const nlohmann::json body = {
             {"text", texts[i]}, {"source_lang", UppercaseLanguage(source)}, {"target_lang", UppercaseLanguage(target)}};
         const std::string payload = body.dump();

@@ -21,37 +21,37 @@ jobs:
 
   lock:
     name: Product inputs
-    runs-on: ubuntu-24.04
+    runs-on: depot-ubuntu-24.04
     timeout-minutes: 60
     steps:
-      # The dictionary validator is compared against the engine's copy of it, so this job needs the
-      # submodule's contents and not just its gitlink.
+      # The engine is vendored in-tree, so a plain checkout already carries the contracts this job
+      # compares against. opencc and cpp-pinyin are still submodules but nothing here builds.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
       - name: Check the shared dictionary validator
         run: python3 scripts/check-dictionary-contract.py
       - name: Check product-lock contract
         run: python3 scripts/check-product-lock-contract.py
+      # The voice activity detector is committed rather than downloaded, and it is executed inside
+      # the IME process. The engine's own voice.yml used to re-check its digest; that workflow left
+      # with the submodule, so the check moves here rather than disappearing.
+      - name: Check the committed voice model against its recorded digest
+        run: |
+          echo '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3  engine/voice/assets/models/silero_vad.onnx' | sha256sum --check --strict
       - name: Test rejection of changed or mismatched inputs
         run: python3 -m unittest discover -s tests -p 'test_product_lock.py'
       - name: Test local environment setup in a moved checkout
         run: python3 -m unittest discover -s tests -p 'test_prepare_env.py'
       - name: Test the automatic release CI gate
         run: python3 -m unittest discover -s tests -p 'test_release_pr_ci.py'
-      - name: Test the engine-bump auto-merge guards
-        run: |
-          python3 -m pip install --quiet pyyaml
-          python3 -m unittest discover -s tests -p 'test_engine_bump_triage.py'
+      - name: Test the Zhuyin dictionary build rules
+        run: python3 -m unittest discover -s tests -p 'test_zhuyin_dictionary.py'
       - name: Read the reviewed lock
         id: lock
-        run: |
-          python3 scripts/product_lock.py verify-contracts .
-          python3 scripts/product_lock.py outputs --github-output "$GITHUB_OUTPUT"
+        run: python3 scripts/product_lock.py outputs --github-output "$GITHUB_OUTPUT"
 
   windows:
     name: Windows ${{ matrix.name }}
-    runs-on: windows-2025
+    runs-on: depot-windows-2025-8
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -109,13 +109,13 @@ jobs:
   # races and null dereferences that the Debug build did not catch. Linux acted on that; this
   # repository had no sanitizer coverage at all.
   #
-  # Sanitizing the whole server would mean a sanitized Boost, curl, sqlite and WebView2 on a Windows
-  # runner. Instead the host-independent parsing and policy code builds as its own tiny target with
+  # Sanitizing the whole server would mean a sanitized Boost, curl and sqlite on a Windows runner.
+  # Instead the host-independent parsing and policy code builds as its own tiny target with
   # no dependencies, which runs under ASan and UBSan on Linux in seconds. It covers less than a full
   # sanitized build would; it covers it on every pull request.
   sanitizers:
     name: Sanitizers
-    runs-on: ubuntu-24.04
+    runs-on: depot-ubuntu-24.04-8
     timeout-minutes: 10
     steps:
       - name: Check out source
@@ -135,13 +135,14 @@ jobs:
   server:
     name: Server
     needs: lock
-    runs-on: windows-2025
+    runs-on: depot-windows-2025-8
     timeout-minutes: 90
     # sccache caches individual MSVC compiles across runs so an incremental change recompiles only
     # what it touched instead of the whole server + engine tree. It needs SCCACHE_GHA_ENABLED for
     # every step that shells out to the compiler (configure probes it too, not just build).
     env:
       SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,7 +157,12 @@ jobs:
       # before configuring. Defaults to the x64 host/target, matching the build below.
       - name: Set up MSVC environment
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - name: Verify direct MSVC fallback
+        shell: pwsh
+        run: ./scripts/ci/test-sccache-fallback.ps1
       - name: Set up sccache
+        id: sccache
+        continue-on-error: true
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Install Boost
         shell: pwsh
@@ -175,12 +181,15 @@ jobs:
       # (check-server-binaries.ps1, ctest -C Release) already depend on.
       - name: Configure
         shell: pwsh
-        run: >
-          cmake -S server -B server/build-release -G "Ninja Multi-Config"
-          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-          -DVCPKG_TARGET_TRIPLET=x64-windows
-          -DCMAKE_C_COMPILER_LAUNCHER=sccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+        run: |
+          $cmakeArgs = @(
+            '-S', 'server', '-B', 'server/build-release', '-G', 'Ninja Multi-Config',
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake",
+            '-DVCPKG_TARGET_TRIPLET=x64-windows'
+          )
+          $cmakeArgs += @(./scripts/ci/cmake-sccache-args.ps1 -SetupOutcome '${{ steps.sccache.outcome }}')
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Save dependency binaries before compiling
         if: steps.vcpkg-cache.outputs.matched-key != format('{0}-complete', steps.vcpkg-cache.outputs.key)
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -191,7 +200,8 @@ jobs:
         shell: pwsh
         run: cmake --build server/build-release --config Release --parallel
       - name: Report sccache hit rate
-        if: always()
+        if: ${{ !cancelled() && steps.sccache.outcome == 'success' }}
+        continue-on-error: true
         shell: pwsh
         run: sccache --show-stats
       - name: Check the Release binaries and symbols
@@ -203,9 +213,85 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/ci/test-server.ps1 -ServerRoot server -StagingRoot "$env:RUNNER_TEMP/product-data" -BuildDir build-release
 
+  # The Server job builds the engine as a library with BUILD_TESTING off, so the engine's own suite
+  # only ever ran on developer machines. It covers behaviour server/tests cannot reach, such as the
+  # user journal's per-thread connections and the rule that closing it releases every cached
+  # handle into the data directory. Built standalone from engine/vcpkg.json, tested against the
+  # same locked dictionaries as the Server.
+  engine:
+    name: Engine
+    needs: lock
+    runs-on: depot-windows-2025-8
+    timeout-minutes: 60
+    # Same sccache setup as the Server job. SCCACHE_IGNORE_SERVER_IO_ERROR lets a compile fall back
+    # to plain cl.exe when the sccache server is unreachable, so a GitHub cache outage costs time
+    # instead of failing this required check.
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore dependency binaries
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache
+        with:
+          scope: engine-x64-windows
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - name: Set up sccache
+        id: sccache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      # Keep Ninja Multi-Config: CMake ignores CMAKE_<LANG>_COMPILER_LAUNCHER under the Visual
+      # Studio generator, so switching back to -A x64 would silently disable sccache.
+      #
+      # X_VCPKG_APPLOCAL_DEPS_SERIALIZED exists for this job and little else. vcpkg's default
+      # applocal pass runs as a POST_BUILD command on every executable, and every one of them
+      # copies the same sqlite3.dll into the same Release directory. Twenty-plus test binaries
+      # linking in parallel therefore race to write one file, and the loser dies with "The
+      # process cannot access the file because it is being used by another process", a red
+      # Engine check with nothing wrong in the code. The option adds USES_TERMINAL to those
+      # commands, which makes Ninja run post-build steps one at a time. It is marked
+      # experimental upstream (microsoft/vcpkg#13025); if a future vcpkg drops it, the durable
+      # fix is VCPKG_APPLOCAL_DEPS=OFF plus a PATH entry in the CTest environment.
+      - name: Configure
+        shell: pwsh
+        run: |
+          $cmakeArgs = @(
+            '-S', 'engine', '-B', 'engine/build', '-G', 'Ninja Multi-Config',
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake",
+            '-DVCPKG_TARGET_TRIPLET=x64-windows', '-DBUILD_TESTING=ON',
+            '-DX_VCPKG_APPLOCAL_DEPS_SERIALIZED=ON'
+          )
+          $cmakeArgs += @(./scripts/ci/cmake-sccache-args.ps1 -SetupOutcome '${{ steps.sccache.outcome }}')
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Save dependency binaries before compiling
+        if: steps.vcpkg-cache.outputs.matched-key != format('{0}-complete', steps.vcpkg-cache.outputs.key)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.vcpkg-cache.outputs.path }}
+          key: ${{ steps.vcpkg-cache.outputs.key }}-complete
+      - name: Build
+        shell: pwsh
+        run: cmake --build engine/build --config Release --parallel
+      - name: Report sccache hit rate
+        if: ${{ !cancelled() && steps.sccache.outcome == 'success' }}
+        continue-on-error: true
+        shell: pwsh
+        run: sccache --show-stats
+      - name: Test with the product's exact data
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/ci/test-engine.ps1 -BuildDir engine/build -StagingRoot "$env:RUNNER_TEMP/product-data"
+
   gui:
     name: GUI framework
-    runs-on: windows-2025
+    runs-on: depot-windows-2025-8
     timeout-minutes: 30
     steps:
       - name: Check out source
@@ -222,64 +308,53 @@ jobs:
         shell: pwsh
         run: ctest --no-tests=error --test-dir ui/build -C Release --verbose --timeout 60
 
-  pages:
-    name: Settings page
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+  # External skins are plain data, so the checks are the manifest contract the Server catalog
+  # enforces plus the example's installer; both run against the example and the skins/ collection.
+  skins:
+    name: Skins
+    runs-on: depot-windows-2025-8
+    timeout-minutes: 10
     steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: true
-
-      # The pages ship a copy of the engine's web contract. Before the consolidation the product
-      # lock kept that copy honest by pinning UiHtml and the engine together; inside one repository
-      # the engine submodule is the pin, so the copy is checked against it directly.
-      - name: Check the bundled contract against the engine submodule
-        run: python3 ui-html/scripts/sync-contracts.py --check
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          version: 10
-
-      - name: Set up Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: ui-html/webview2/settings/ime-settings/pnpm-lock.yaml
-
-      - name: Install
-        working-directory: ui-html/webview2/settings/ime-settings
-        run: pnpm install --frozen-lockfile
-
-      - name: Test
-        working-directory: ui-html/webview2/settings/ime-settings
-        run: pnpm test
-
-      # Same command the release workflow runs. Until it was added here it was only ever exercised
-      # during a release, so a break surfaced while cutting a version.
-      - name: Build
-        working-directory: ui-html/webview2/settings/ime-settings
-        run: pnpm build
-
-      - name: Check the output the installer collects
-        working-directory: ui-html/webview2/settings/ime-settings
-        run: |
-          test -f dist/index.html
-          echo "dist contents:"
-          ls -la dist
+          python-version: '3.14'
+      - name: Validate the example manifests and referenced assets
+        working-directory: examples/skin-examples
+        run: python -m unittest discover -s tests -v
+      - name: Validate the skins collection against the same contract
+        working-directory: examples/skin-examples
+        env:
+          MSIME_SKINS_DIR: ../../skins
+        run: python -m unittest discover -s tests -v
+      - name: Test install, activation and repeated installation in a temporary user directory
+        working-directory: examples/skin-examples
+        run: ./tests/install.ps1
 
   packaging:
     name: Package contents
-    runs-on: windows-2025
+    runs-on: depot-windows-2025-8
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test full and light package contents without registering or installing
         run: ./installer/tests/package-files.ps1
+      - name: Test that the installer preserves user data on upgrade
+        run: ./installer/tests/preserve-user-data.ps1
+      - name: Check installer cloud choice and config preservation
+        run: python ./installer/tests/test_cloud_choice.py
+      - name: Test cloud choice with Inno Setup
+        run: ./installer/tests/cloud-choice.ps1
+      - name: Test that bundled skins back up changed user copies before overwriting
+        run: ./installer/tests/bundled-skins.ps1
+      - name: Check that uninstall asks by default and keeps data for reinstall
+        run: python ./installer/tests/test_uninstall_keep_data.py
+      - name: Test that silent uninstall keeps user data only with /KEEPDATA
+        run: ./installer/tests/uninstall-keep-data.ps1
+      - name: Test that upgrades keep the desktop neural model and sc.lm older packages shipped
+        run: ./installer/tests/retired-models.ps1
       - name: Stop local packaging after failed component builds
         run: ./installer/tests/build-failures.ps1
       - name: Test local Server test entrypoints in a moved checkout

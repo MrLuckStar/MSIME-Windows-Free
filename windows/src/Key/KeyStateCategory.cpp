@@ -1,6 +1,7 @@
 #include "KeyStateCategory.h"
 #include "Globals.h"
 #include "Ipc.h"
+#include "../../../engine/contracts/voice_insert_receipt.h"
 #include "MetasequoiaIMEBaseStructure.h"
 #include <debugapi.h>
 
@@ -91,6 +92,18 @@ HRESULT CKeyStateCategory::KeyStateHandler(KEYSTROKE_FUNCTION function, KeyHandl
 
     case FUNCTION_INSERT_TEXT:
         return _pTextService->_HandleInsertText(dto.ec, dto.pContext, dto.prefetchedText);
+    case FUNCTION_INSERT_VOICE_TEXT: {
+        const auto payload = FanyImeVoiceInsert::Decode(dto.prefetchedText);
+        if (payload.receipt == 0)
+            return E_INVALIDARG;
+        bool written = false;
+        const auto result = _pTextService->_HandleInsertText(dto.ec, dto.pContext, payload.text, true, &written);
+        SendVoiceInsertReceipt(payload.receipt, written);
+        return result;
+    }
+
+    case FUNCTION_CYCLE_INPUT_MODE:
+        return _pTextService->_HandleCycleInputMode(dto.ec, dto.pContext, dto.prefetchedText);
 
     case FUNCTION_UPDATE_VOICE_COMPOSITION:
         return _pTextService->_HandleUpdateVoiceComposition(dto.ec, dto.pContext, dto.prefetchedText);
@@ -117,12 +130,23 @@ HRESULT CKeyStateCategory::KeyStateHandler(KEYSTROKE_FUNCTION function, KeyHandl
     case FUNCTION_BACKSPACE:
         return HandleKeyBackspace(dto);
 
+    case FUNCTION_BACKSPACE_SEGMENT:
+        return HandleKeySegmentBackspace(dto);
+
     case FUNCTION_DELETE:
         return HandleKeyDelete(dto);
 
     case FUNCTION_MOVE_LEFT:
     case FUNCTION_MOVE_RIGHT:
+    case FUNCTION_MOVE_HOME:
+    case FUNCTION_MOVE_END:
         return HandleKeyArrow(dto);
+
+    case FUNCTION_MOVE_LEFT_SEGMENT:
+    case FUNCTION_MOVE_RIGHT_SEGMENT:
+    case FUNCTION_MOVE_LEFT_CANDIDATE:
+    case FUNCTION_MOVE_RIGHT_CANDIDATE:
+        return HandleKeyArrowSegment(dto);
 
     case FUNCTION_MOVE_UP:
     case FUNCTION_MOVE_DOWN:
@@ -137,6 +161,14 @@ HRESULT CKeyStateCategory::KeyStateHandler(KEYSTROKE_FUNCTION function, KeyHandl
 
     case FUNCTION_PUNCTUATION:
         return HandleKeyPunctuation(dto);
+
+    case FUNCTION_APPLY_COMPOSITION_RESTORE:
+        return _pTextService->_HandleApplyCompositionRestore(dto.ec, dto.pContext, dto.prefetchedText);
+
+    case FUNCTION_SERVER_COMPOSITION_REWRITE:
+        // Never dispatched here: _DispatchKeyDown sends it through the async Server reply path, or downgrades it to
+        // the plain Backspace / punctuation before sending when that path is unavailable.
+        return S_OK;
 
     case FUNCTION_SELECT_BY_NUMBER:
         return HandleKeySelectByNumber(dto);
@@ -227,6 +259,13 @@ HRESULT CKeyStateCategory::HandleKeyBackspace(KeyHandlerEditSessionDTO dto)
     return E_NOTIMPL;
 }
 
+//_HandleCompositionBackspaceSegment
+HRESULT CKeyStateCategory::HandleKeySegmentBackspace(KeyHandlerEditSessionDTO dto)
+{
+    dto;
+    return E_NOTIMPL;
+}
+
 //_HandleCompositionDelete
 HRESULT CKeyStateCategory::HandleKeyDelete(KeyHandlerEditSessionDTO dto)
 {
@@ -236,6 +275,13 @@ HRESULT CKeyStateCategory::HandleKeyDelete(KeyHandlerEditSessionDTO dto)
 
 //_HandleCompositionArrowKey
 HRESULT CKeyStateCategory::HandleKeyArrow(KeyHandlerEditSessionDTO dto)
+{
+    dto;
+    return E_NOTIMPL;
+}
+
+//_HandleCompositionArrowKeySegment (Ctrl+Left / Ctrl+Right)
+HRESULT CKeyStateCategory::HandleKeyArrowSegment(KeyHandlerEditSessionDTO dto)
 {
     dto;
     return E_NOTIMPL;
@@ -312,6 +358,10 @@ HRESULT CKeyStateComposing::HandleKeyConvertWildCard(KeyHandlerEditSessionDTO dt
 
 HRESULT CKeyStateComposing::HandleKeyCancel(KeyHandlerEditSessionDTO dto)
 {
+    if (dto.code == VK_ESCAPE)
+    {
+        return _pTextService->_HandleEscapeCancel(dto.ec, dto.pContext, dto.requestId);
+    }
     return _pTextService->_HandleCancel(dto.ec, dto.pContext);
 }
 
@@ -325,6 +375,11 @@ HRESULT CKeyStateComposing::HandleKeyBackspace(KeyHandlerEditSessionDTO dto)
     return _pTextService->_HandleCompositionBackspace(dto.ec, dto.pContext, dto.requestId);
 }
 
+HRESULT CKeyStateComposing::HandleKeySegmentBackspace(KeyHandlerEditSessionDTO dto)
+{
+    return _pTextService->_HandleCompositionBackspaceSegment(dto.ec, dto.pContext, dto.requestId);
+}
+
 HRESULT CKeyStateComposing::HandleKeyDelete(KeyHandlerEditSessionDTO dto)
 {
     return _pTextService->_HandleCompositionDelete(dto.ec, dto.pContext, dto.requestId);
@@ -333,6 +388,11 @@ HRESULT CKeyStateComposing::HandleKeyDelete(KeyHandlerEditSessionDTO dto)
 HRESULT CKeyStateComposing::HandleKeyArrow(KeyHandlerEditSessionDTO dto)
 {
     return _pTextService->_HandleCompositionArrowKey(dto.ec, dto.pContext, dto.arrowKey, dto.requestId);
+}
+
+HRESULT CKeyStateComposing::HandleKeyArrowSegment(KeyHandlerEditSessionDTO dto)
+{
+    return _pTextService->_HandleCompositionArrowKeySegment(dto.ec, dto.pContext, dto.arrowKey, dto.requestId);
 }
 
 HRESULT CKeyStateComposing::HandleKeyDoubleSingleByte(KeyHandlerEditSessionDTO dto)
@@ -368,7 +428,23 @@ HRESULT CKeyStateCandidate::HandleKeyFinalizeCandidatelistForVKReturn(KeyHandler
 // HandleKeyFinalizeCandidatelistAndInput
 HRESULT CKeyStateCandidate::HandleKeyFinalizeCandidatelistAndInput(KeyHandlerEditSessionDTO dto)
 {
-    _pTextService->_HandleCandidateFinalize(dto.ec, dto.pContext, dto.requestId, dto.prefetchedText);
+    const HRESULT finalizeHr =
+        _pTextService->_HandleCandidateFinalize(dto.ec, dto.pContext, dto.requestId, dto.prefetchedText);
+    if (finalizeHr == FANY_S_COMMIT_REPLY_NOT_READY)
+    {
+        // The commit applied nothing: do not type the pending character into a
+        // composition the finalize half has not resolved yet. The session's
+        // completion hook hands the request back to the poll, which re-runs
+        // this session once the reply is in.
+        return finalizeHr;
+    }
+    if (finalizeHr == FANY_E_COMMIT_REPLY_AMBIGUOUS || finalizeHr == HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE))
+    {
+        // The reply was a transport failure: the key is dropped with a full
+        // reset, so the character must not be typed either. Reporting S_OK here
+        // would mark the key applied and leave TSF and the Server out of sync.
+        return finalizeHr;
+    }
     return _pTextService->_HandleCompositionInput(dto.ec, dto.pContext, dto.wch, dto.requestId);
 }
 
@@ -386,6 +462,10 @@ HRESULT CKeyStateCandidate::HandleKeyConvert(KeyHandlerEditSessionDTO dto)
 //_HandleCancel
 HRESULT CKeyStateCandidate::HandleKeyCancel(KeyHandlerEditSessionDTO dto)
 {
+    if (dto.code == VK_ESCAPE)
+    {
+        return _pTextService->_HandleEscapeCancel(dto.ec, dto.pContext, dto.requestId);
+    }
     return _pTextService->_HandleCancel(dto.ec, dto.pContext);
 }
 

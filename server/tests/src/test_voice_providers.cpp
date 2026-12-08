@@ -1,4 +1,6 @@
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include "voice-input/voice_providers.h"
 #include "tests/includes/test_framework.h"
 
@@ -11,6 +13,10 @@ TEST_CASE(voice_providers_resolve_openai_compatible_defaults)
     REQUIRE_EQ(VoiceInput::DefaultAsrEndpoint("openai"), "https://api.openai.com/v1/audio/transcriptions");
     REQUIRE_EQ(VoiceInput::DefaultAsrModel("openai"), "whisper-1");
     REQUIRE_EQ(VoiceInput::DefaultAsrModel("siliconflow"), "FunAudioLLM/SenseVoiceSmall");
+    // MiniMax 语音转文字：multipart file+model，响应 {text}，与现有解析兼容（实测 HTTP 200）。
+    REQUIRE_EQ(VoiceInput::DefaultAsrEndpoint("minimax"), "https://api.minimax.cn/v1/speech_to_text");
+    REQUIRE_EQ(VoiceInput::DefaultAsrModel("minimax"), "asr-1.0");
+    REQUIRE_EQ(VoiceInput::AsrTokenSlotKey("minimax"), "asr_token_minimax");
     REQUIRE_EQ(VoiceInput::AsrTokenSlotKey("siliconflow"), "asr_token_siliconflow");
     REQUIRE(VoiceInput::IsPlaceholderToken("<YOUR_OWN_DOUBAO_ACCESS_TOKEN>"));
     {
@@ -41,6 +47,35 @@ TEST_CASE(voice_providers_resolve_openai_compatible_defaults)
     }
     REQUIRE_EQ(VoiceInput::DefaultPolishEndpoint("deepseek"), "https://api.deepseek.com/chat/completions");
     REQUIRE_EQ(VoiceInput::DefaultPolishModel("openai"), "gpt-4o-mini");
+}
+
+// The new console issues one API Key sent as X-Api-Key; the legacy console needs App ID +
+// Access Token. Picking the wrong header set fails authentication, so the fallback for configs
+// written before doubao_auth_mode existed has to key off a *usable* App ID, not a placeholder.
+TEST_CASE(voice_providers_select_doubao_auth_mode)
+{
+    REQUIRE_EQ(VoiceInput::NormalizeDoubaoAuthMode("api_key", "real-app-id"), "api_key");
+    REQUIRE_EQ(VoiceInput::NormalizeDoubaoAuthMode("legacy", ""), "legacy");
+    REQUIRE_EQ(VoiceInput::NormalizeDoubaoAuthMode("LEGACY", ""), "legacy");
+
+    // Absent or unrecognised setting: infer from the App ID.
+    REQUIRE_EQ(VoiceInput::NormalizeDoubaoAuthMode("", "real-app-id"), "legacy");
+    REQUIRE_EQ(VoiceInput::NormalizeDoubaoAuthMode("", ""), "api_key");
+    REQUIRE_EQ(VoiceInput::NormalizeDoubaoAuthMode("nonsense", "real-app-id"), "legacy");
+    // The shipped placeholders must not be mistaken for a configured legacy console.
+    REQUIRE_EQ(VoiceInput::NormalizeDoubaoAuthMode("", "<YOUR_OWN_DOUBAO_APP_ID>"), "api_key");
+    REQUIRE_EQ(VoiceInput::NormalizeDoubaoAuthMode("", "<YOUR_ASR_APP_KEY>"), "api_key");
+
+    VoiceInputConfig config;
+    config.doubao_auth_mode = "api_key";
+    config.asr_app_key = "real-app-id";
+    REQUIRE(!VoiceInput::UsesDoubaoLegacyAuth(config));
+    config.doubao_auth_mode = "legacy";
+    REQUIRE(VoiceInput::UsesDoubaoLegacyAuth(config));
+    config.doubao_auth_mode.clear();
+    REQUIRE(VoiceInput::UsesDoubaoLegacyAuth(config));
+    config.asr_app_key.clear();
+    REQUIRE(!VoiceInput::UsesDoubaoLegacyAuth(config));
 }
 
 TEST_CASE(voice_providers_use_builtin_prompt_until_overridden)

@@ -6,8 +6,6 @@
 inline float SCALE = 1.0f;
 inline int POP_UP_WND_WIDTH = 43;
 inline int POP_UP_WND_HEIGHT = 55;
-inline int SHADOW_WIDTH = 15;
-inline int SHADOW_HEIGHT = 15;
 
 //
 // 候选窗口
@@ -17,13 +15,11 @@ inline int SHADOW_HEIGHT = 15;
 //
 inline int CANDIDATE_WINDOW_WIDTH = 120;
 inline int CANDIDATE_WINDOW_HEIGHT = 232;
-// Horizontal (and long vertical) candidates wrap beyond this CSS DIP width.
-inline constexpr int CANDIDATE_WINDOW_MAX_WIDTH_DIP = 720;
 
 inline int DEFAULT_WINDOW_WIDTH = CANDIDATE_WINDOW_WIDTH;
 inline int DEFAULT_WINDOW_HEIGHT = CANDIDATE_WINDOW_HEIGHT;
-inline float DEFAULT_WINDOW_WIDTH_DIP = CANDIDATE_WINDOW_WIDTH;
-inline float DEFAULT_WINDOW_HEIGHT_DIP = CANDIDATE_WINDOW_HEIGHT;
+inline float DEFAULT_WINDOW_WIDTH_DIP = static_cast<float>(CANDIDATE_WINDOW_WIDTH);
+inline float DEFAULT_WINDOW_HEIGHT_DIP = static_cast<float>(CANDIDATE_WINDOW_HEIGHT);
 
 inline const int MAX_HAN_CHARS = 27;
 inline const int MAX_LINES = 8;
@@ -35,7 +31,7 @@ inline bool is_global_wnd_cand_shown = false;
 
 //
 // 托盘区语言栏菜单窗口
-// MENU_CONTENT_*_DIP is the measured CSS size; MENU_WINDOW_* is the derived
+// MENU_CONTENT_*_DIP is the measured content size; MENU_WINDOW_* is the derived
 // physical host size (dip * current scale). Caching DIPs lets live DPI changes
 // and each show recompute physical size without a stale pixel cache.
 //
@@ -48,28 +44,25 @@ inline HWND global_hwnd_menu = NULL;
 inline bool is_global_wnd_menu_shown = false;
 
 //
-// settings 窗口
-//
-inline int SETTINGS_WINDOW_WIDTH = 900;
-inline int SETTINGS_WINDOW_HEIGHT = 680;
-
-inline HWND global_hwnd_settings = NULL;
-inline bool is_global_wnd_settings_shown = false;
-
-//
 // 悬浮工具栏窗口
 //
 inline int FTB_WND_WIDTH = 207;
-// Content bar height in DIPs (matches CSS --ftb-bar-height). Shadow is added on
-// the host separately so box-shadow is not clipped.
+// Content bar height in DIPs. The initial host adds the shadow margin
+// separately so the shadow is not clipped.
 inline int FTB_WND_HEIGHT = 35;
 inline int FTB_WND_SHADOW_WIDTH = 8;
-// Last measured .status-bar size in CSS DIPs (0 until first successful measure).
+// Last measured bar size in DIPs (0 until first successful measure).
 inline double FTB_CONTENT_WIDTH_DIP = 0.0;
 inline double FTB_CONTENT_HEIGHT_DIP = 0.0;
+// Off-screen margin (physical px) the host was last placed with, so a resize
+// that changes it (shadow toggled) can keep the visible bar where it was.
+inline RECT FTB_HOST_INSETS_PX = {};
+inline bool FTB_HOST_INSETS_VALID = false;
 
 inline HWND global_hwnd_ftb = NULL;
 inline bool is_global_wnd_ftb_shown = false;
+inline HWND global_hwnd_caret_state = NULL;
+inline bool is_global_wnd_caret_state_shown = false;
 
 //
 // 全屏状态

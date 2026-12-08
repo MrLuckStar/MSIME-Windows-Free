@@ -2,13 +2,14 @@
 #include "config/ime_config.h"
 #include "defines/globals.h"
 #include "ipc/ipc.h"
-#include "webview_utils.h"
+#include "global/globals.h"
 #include <algorithm>
 #include <cmath>
 #include <utility>
 #include <winuser.h>
 #include <dwmapi.h>
 #include <shellscalingapi.h>
+#include <shellapi.h>
 
 #pragma comment(lib, "Shcore.lib")
 
@@ -78,11 +79,235 @@ FLOAT ScaleFromMonitor(HMONITOR hMonitor)
 }
 } // namespace
 
+namespace
+{
+const RECT &ScreenAreaRect(const MONITORINFO &info, ScreenArea area)
+{
+    return area == ScreenArea::WorkArea ? info.rcWork : info.rcMonitor;
+}
+
+struct VisibleRegionBuilder
+{
+    HRGN region = nullptr;
+    ScreenArea area = ScreenArea::WorkArea;
+};
+
+BOOL CALLBACK AddMonitorAreaToRegion(HMONITOR monitor, HDC, LPRECT, LPARAM data)
+{
+    auto *builder = reinterpret_cast<VisibleRegionBuilder *>(data);
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfo(monitor, &info))
+    {
+        return TRUE;
+    }
+
+    HRGN areaRegion = CreateRectRgnIndirect(&ScreenAreaRect(info, builder->area));
+    if (areaRegion)
+    {
+        CombineRgn(builder->region, builder->region, areaRegion, RGN_OR);
+        DeleteObject(areaRegion);
+    }
+    return TRUE;
+}
+
+bool IsRectInsideVisibleScreens(const RECT &rect, ScreenArea area)
+{
+    HRGN visibleRegion = CreateRectRgn(0, 0, 0, 0);
+    HRGN windowRegion = CreateRectRgnIndirect(&rect);
+    HRGN outsideRegion = CreateRectRgn(0, 0, 0, 0);
+    bool inside = true;
+    if (visibleRegion && windowRegion && outsideRegion)
+    {
+        VisibleRegionBuilder builder{visibleRegion, area};
+        EnumDisplayMonitors(nullptr, nullptr, AddMonitorAreaToRegion, reinterpret_cast<LPARAM>(&builder));
+        inside = CombineRgn(outsideRegion, windowRegion, visibleRegion, RGN_DIFF) == NULLREGION;
+    }
+    if (visibleRegion)
+        DeleteObject(visibleRegion);
+    if (windowRegion)
+        DeleteObject(windowRegion);
+    if (outsideRegion)
+        DeleteObject(outsideRegion);
+    return inside;
+}
+} // namespace
+
+bool KeepRectOnVisibleScreens(RECT &rect, ScreenArea area, HMONITOR *monitor, const RECT &offscreenInsets)
+{
+    RECT content{rect.left + offscreenInsets.left, rect.top + offscreenInsets.top, rect.right - offscreenInsets.right,
+                 rect.bottom - offscreenInsets.bottom};
+    if (content.right <= content.left || content.bottom <= content.top)
+    {
+        content = rect;
+    }
+    if (IsRectInsideVisibleScreens(content, area))
+    {
+        return false;
+    }
+
+    // Nearest monitor of the rect's center instead of MonitorFromRect: a host
+    // straddling a seam must keep the side the user dropped it on, and a host
+    // beyond every screen must come back towards where it was pushed.
+    const POINT center{content.left + (content.right - content.left) / 2,
+                       content.top + (content.bottom - content.top) / 2};
+    const HMONITOR target = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{sizeof(info)};
+    if (!target || !GetMonitorInfo(target, &info))
+    {
+        return false;
+    }
+    if (monitor)
+    {
+        *monitor = target;
+    }
+
+    const RECT &bounds = ScreenAreaRect(info, area);
+    const int width = content.right - content.left;
+    const int height = content.bottom - content.top;
+    const int maxX = (std::max)(static_cast<int>(bounds.left), static_cast<int>(bounds.right) - width);
+    const int maxY = (std::max)(static_cast<int>(bounds.top), static_cast<int>(bounds.bottom) - height);
+    const int x = (std::max)(static_cast<int>(bounds.left), (std::min)(static_cast<int>(content.left), maxX));
+    const int y = (std::max)(static_cast<int>(bounds.top), (std::min)(static_cast<int>(content.top), maxY));
+    if (x == content.left && y == content.top)
+    {
+        return false;
+    }
+    OffsetRect(&rect, x - content.left, y - content.top);
+    return true;
+}
+
+void ClipWindowToVisibleScreens(HWND hwnd, ScreenArea area, HRGN shape)
+{
+    RECT rect{};
+    if (!hwnd || !GetWindowRect(hwnd, &rect))
+    {
+        return;
+    }
+    HRGN visible = CreateRectRgn(0, 0, 0, 0);
+    HRGN clipped = CreateRectRgnIndirect(&rect);
+    HRGN whole = CreateRectRgnIndirect(&rect);
+    HRGN current = CreateRectRgn(0, 0, 0, 0);
+    if (visible && clipped && whole && current)
+    {
+        VisibleRegionBuilder builder{visible, area};
+        EnumDisplayMonitors(nullptr, nullptr, AddMonitorAreaToRegion, reinterpret_cast<LPARAM>(&builder));
+        const int kind = CombineRgn(clipped, clipped, visible, RGN_AND);
+        const bool hasRegion = GetWindowRgn(hwnd, current) != ERROR;
+        // Nothing visible means the host is mid-drag between screens; the
+        // clamp at the end of the drag brings it back, so leave it alone.
+        if (kind != NULLREGION)
+        {
+            const bool whollyVisible = kind == ERROR || EqualRgn(clipped, whole);
+            OffsetRgn(clipped, -rect.left, -rect.top);
+            // A shaped window keeps its shape, trimmed to the visible part.
+            if (shape && whollyVisible)
+            {
+                CombineRgn(clipped, shape, nullptr, RGN_COPY);
+            }
+            else if (shape)
+            {
+                CombineRgn(clipped, clipped, shape, RGN_AND);
+            }
+            if (whollyVisible && !shape)
+            {
+                if (hasRegion)
+                {
+                    SetWindowRgn(hwnd, nullptr, TRUE);
+                }
+            }
+            // SetWindowRgn repaints, and it runs on every move during a drag.
+            else if (!hasRegion || !EqualRgn(current, clipped))
+            {
+                // The system owns the region once it is set.
+                if (SetWindowRgn(hwnd, clipped, TRUE))
+                {
+                    clipped = nullptr;
+                }
+            }
+        }
+    }
+    for (HRGN region : {visible, clipped, whole, current})
+    {
+        if (region)
+        {
+            DeleteObject(region);
+        }
+    }
+}
+
+bool SystemAnimationsEnabled()
+{
+    BOOL enabled = TRUE;
+    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0))
+    {
+        return true;
+    }
+    return enabled != FALSE;
+}
+
+bool SystemTransparencyEnabled()
+{
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS)
+    {
+        return true;
+    }
+    return value != 0;
+}
+
+bool IsWindowInMoveSizeLoop(HWND hwnd)
+{
+    // Ask USER32 instead of mirroring WM_ENTERSIZEMOVE/WM_EXITSIZEMOVE in a
+    // flag: a mirrored flag stays set forever if the HWND is torn down while
+    // the loop runs and never sees WM_EXITSIZEMOVE.
+    const DWORD thread = hwnd ? GetWindowThreadProcessId(hwnd, nullptr) : 0;
+    GUITHREADINFO info{sizeof(info)};
+    return thread != 0 && GetGUIThreadInfo(thread, &info) && (info.flags & GUI_INMOVESIZE) != 0 &&
+           info.hwndMoveSize == hwnd;
+}
+
+POINT PlaceResizedHost(HWND hwnd, int width, int height, const RECT *suggestedRect, const RECT &offscreenInsets,
+                       const RECT *previousInsets)
+{
+    RECT target{};
+    if (suggestedRect)
+    {
+        target = *suggestedRect;
+    }
+    else
+    {
+        GetWindowRect(hwnd, &target);
+    }
+    // Keep the visible part still when the margin around it changes size;
+    // anchoring the host's own top-left would shift it by the difference.
+    const bool insetsChanged = previousInsets && !suggestedRect && !EqualRect(previousInsets, &offscreenInsets);
+    if (insetsChanged)
+    {
+        target.left += previousInsets->left - offscreenInsets.left;
+        target.top += previousInsets->top - offscreenInsets.top;
+    }
+    target.right = target.left + width;
+    target.bottom = target.top + height;
+    // A caption drag owns the position until it ends (WM_EXITSIZEMOVE clamps
+    // then). Clamping mid-drag fights the move loop and snaps the host back to
+    // the screen it came from.
+    if (!IsWindowInMoveSizeLoop(hwnd))
+    {
+        // A changed margin re-checks the visible part against the work area,
+        // as the end of a drag does, so rounding cannot tuck it under the taskbar.
+        KeepRectOnVisibleScreens(target, insetsChanged ? ScreenArea::WorkArea : ScreenArea::Monitor, nullptr,
+                                 offscreenInsets);
+    }
+    return {target.left, target.top};
+}
+
 FLOAT GetWindowScale(HWND hwnd)
 {
     // GetDpiForWindow returns 0 for an invalid HWND. A 0 scale silently collapses
-    // every host window to 0x0, which breaks WebView2 bring-up and hides the
-    // floating toolbar, so fall back to the system DPI instead.
+    // every host window to 0x0, which hides the floating toolbar, so fall back
+    // to the system DPI instead.
     UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 0;
     if (dpi == 0)
     {
@@ -108,6 +333,24 @@ FLOAT GetForegroundWindowScale()
 FLOAT GetScaleForPoint(POINT pt)
 {
     return ScaleFromMonitor(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST));
+}
+
+ResolvedCandidateScale ResolveCandidateScaleForCaret(POINT caret)
+{
+    // SM_REMOTESESSION is only set inside a real remote session; console and
+    // local logons never see it, so the local path is byte-for-byte unchanged.
+    // GetDpiForWindow returns 0 for an invalid/absent foreground HWND, which
+    // drops to the monitor path instead of trusting a bogus 0 scale.
+    if (GetSystemMetrics(SM_REMOTESESSION))
+    {
+        const UINT dpi = GetDpiForWindow(GetForegroundWindow());
+        if (dpi != 0)
+        {
+            return {static_cast<FLOAT>(dpi) / static_cast<FLOAT>(USER_DEFAULT_SCREEN_DPI),
+                    CandidateScaleSource::RdpForeground};
+        }
+    }
+    return {GetScaleForPoint(caret), CandidateScaleSource::Monitor};
 }
 
 HalfScreenDipLimits QueryHalfScreenDipLimitsForPoint(POINT pt)
@@ -173,6 +416,44 @@ double ClampHeightDipToHalfScreen(double heightDip, const HalfScreenDipLimits &l
 MonitorCoordinates GetMonitorCoordinatesFromPoint(POINT pt)
 {
     return MonitorWorkAreaCoordinatesFromHandle(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST));
+}
+
+bool IsForegroundD3DExclusiveFullscreen()
+{
+    // Long enough to keep a typing burst from asking the shell on every key, short against a game
+    // switching display modes, which takes seconds.
+    constexpr ULONGLONG kProbeTtlMs = 300;
+    static ULONGLONG lastProbeTick = 0;
+    static bool lastAnswer = false;
+
+    const ULONGLONG now = GetTickCount64();
+    if (lastProbeTick != 0 && now - lastProbeTick < kProbeTtlMs)
+    {
+        return lastAnswer;
+    }
+    // While a game drops out of exclusive mode or re-enters it, the shell reports QUNS_BUSY for a second or so with
+    // the same window in front; a frame shown then is what makes the mode switch back and forth. Treat that gap as
+    // still exclusive for the window that was last seen exclusive.
+    constexpr ULONGLONG kTransitionGraceMs = 5000;
+    static HWND lastExclusiveWindow = nullptr;
+    static ULONGLONG lastExclusiveTick = 0;
+
+    QUERY_USER_NOTIFICATION_STATE state{};
+    const bool queried = SUCCEEDED(SHQueryUserNotificationState(&state));
+    const HWND foreground = GetForegroundWindow();
+    if (queried && state == QUNS_RUNNING_D3D_FULL_SCREEN)
+    {
+        lastExclusiveWindow = foreground;
+        lastExclusiveTick = now;
+        lastAnswer = true;
+    }
+    else
+    {
+        lastAnswer = queried && state == QUNS_BUSY && foreground != nullptr && foreground == lastExclusiveWindow &&
+                     now - lastExclusiveTick < kTransitionGraceMs;
+    }
+    lastProbeTick = now;
+    return lastAnswer;
 }
 
 //+---------------------------------------------------------------------------
@@ -253,8 +534,6 @@ int AdjustCandidateWindowPosition(                  //
     double minWidthDip                              //
 )
 {
-    Global::MarginTop = 0;
-
     const bool isVertical = GetConfiguredCandidateWindowLayout() == "vertical";
     if (isVertical && containerSize.second > g_max_vertical_container_height_dip)
     {
@@ -302,7 +581,10 @@ int AdjustCandidateWindowPosition(                  //
         properPos->second = coordinates.top + edgePadPx;
     }
 
-    if (properPos->second + decisionHeightPx > coordinates.bottom)
+    // Decide against the same lower limit every downstream clamp uses. Testing
+    // against the bare work-area bottom declared a card "fits below" that the
+    // edge pad then pushed back up — straight onto the caret's own text line.
+    if (properPos->second + decisionHeightPx > coordinates.bottom - edgePadPx)
     {
         // Point[1] is GetTextExt.bottom (the line's bottom). Sit the opaque card
         // so its bottom meets the line's top — same for short and fully expanded
@@ -322,12 +604,14 @@ void ResetCandidatePlacementMemory()
     g_max_vertical_container_height_dip = ::DEFAULT_WINDOW_HEIGHT_DIP;
 }
 
+// hwnd and height are part of the call contract but this placement only clamps the anchor point
+// against the monitor rect, which needs the width alone.
 int AdjustWndPosition( //
-    HWND hwnd,         //
+    HWND /*hwnd*/,     //
     int crateX,        //
     int crateY,        //
     int width,         //
-    int height,        //
+    int /*height*/,    //
     int properPos[2]   //
 )
 {
