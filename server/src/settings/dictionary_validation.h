@@ -3,6 +3,7 @@
 #include "engine/quanpin/quanpin_query.h"
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -46,6 +47,22 @@ std::string ComposeWubiPhraseCode(const std::string &word, const WubiCharCodes &
 
 bool NormalizeFullPinyin(const std::string &input, quanpin::Segments &segments, std::string &normalized,
                          std::size_t expected_syllables = 0);
+
+// 一个字在词库里以 initial 开头的读音，常见的在前。
+using PinyinReadings =
+    std::function<std::vector<std::string>(const std::string &character, char initial)>;
+
+// 简拼、简拼与全拼混写的编码（nh、ni'h、nih）按词里的每个字补成全拼：characters 是词拆开的
+// 每个汉字，一字对应编码的一段，段要么是完整音节，要么是一个首字母，首字母用 readings 补全。
+// 不带分隔符时先按尽量少的简拼段切，所以 xian 切成 xi'an 而不是 xia'n。
+// typed 收到用户输入的编码本身（统一小写，空格当作 ' ），设置页的列表显示它而不是补全后的全拼。
+bool NormalizeAbbreviatedPinyin(const std::string &input, const std::vector<std::string> &characters,
+                                const PinyinReadings &readings, quanpin::Segments &segments,
+                                std::string &normalized, std::string &message, std::string *typed = nullptr);
+
+// 带简拼的查询在词库里匹配 key 的 LIKE 串：每段后面接一个音节剩下的字母（%），段与段之间是
+// 词库存的分隔符 '，所以 n'h 对应 ni'hao、na'hei，ni'h 只对应 ni'hao。每段的字母已由 jp 列限定。
+std::string BuildAbbreviatedPinyinPattern(const quanpin::Segments &segments);
 bool ShouldSkipImportLine(const std::string &line, bool &in_yaml_header);
 bool ParseCodedImportLine(const std::string &line, std::string &word, std::string &code, int &weight,
                           std::string &message, int default_weight = kDefaultPinyinImportWeight);

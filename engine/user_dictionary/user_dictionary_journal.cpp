@@ -255,6 +255,13 @@ bool ensure_schema(sqlite3 *db)
                      "ADD COLUMN last_learned_at INTEGER NOT NULL DEFAULT 0",
                      nullptr, nullptr, nullptr) != SQLITE_OK)
         return false;
+    // Fork：设置页用简拼新增的拼音词条，记下用户当时输入的编码（见 record_typed_code）。
+    if (!has_column(db, "user_dictionary_operations", "typed_code") &&
+        sqlite3_exec(db,
+                     "ALTER TABLE user_dictionary_operations "
+                     "ADD COLUMN typed_code TEXT NOT NULL DEFAULT ''",
+                     nullptr, nullptr, nullptr) != SQLITE_OK)
+        return false;
     if (!execute_sql(db, "CREATE INDEX IF NOT EXISTS temporary_pinyin_words_expiry "
                          "ON user_dictionary_operations(dictionary,learning_count,last_learned_at)"))
         return false;
@@ -822,6 +829,22 @@ bool is_user_inserted(const std::string &user_db_path, DictionaryKind kind, cons
     return stmt && bind_text(stmt.get(), 1, kind_name(kind)) && bind_text(stmt.get(), 2, key) &&
            bind_text(stmt.get(), 3, value) && sqlite3_step(stmt.get()) == SQLITE_ROW &&
            sqlite3_column_int(stmt.get(), 0) != 0;
+}
+
+// Fork：记下用户在设置页新增这个词条时输入的编码。词条在词库和日志里都按补全后的全拼存放
+// （ni'hao，引擎、修改、删除都靠它定位），列表要显示的是用户当时敲的简拼（nh），所以单独记一列。
+// 不借用 display：调频和回放都会把那一列清空。传空串就是清除，词条改回显示全拼。
+bool record_typed_code(const std::string &user_db_path, DictionaryKind kind, const std::string &key,
+                       const std::string &value, const std::string &typed_code)
+{
+    UserDatabase db(user_db_path);
+    if (!db)
+        return false;
+    auto stmt = prepare(db.get(), "UPDATE user_dictionary_operations SET typed_code=?4 "
+                                  "WHERE dictionary=?1 AND key=?2 AND value=?3");
+    return stmt && bind_text(stmt.get(), 1, kind_name(kind)) && bind_text(stmt.get(), 2, key) &&
+           bind_text(stmt.get(), 3, value) && bind_text(stmt.get(), 4, typed_code) &&
+           sqlite3_step(stmt.get()) == SQLITE_DONE;
 }
 
 bool has_user_upsert_for_key(const std::string &user_db_path, DictionaryKind kind, const std::string &key)

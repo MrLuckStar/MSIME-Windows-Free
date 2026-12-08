@@ -9,6 +9,7 @@
 #include "utils/common_utils.h"
 #include "utils/hanzi_pinyin.h"
 #include "engine/common/helpcode_utils.h"
+#include "engine/contracts/dictionary/format.h"
 #include "engine/quanpin/latin_words.h"
 #include "engine/quanpin/quanpin_query.h"
 #include "engine/quanpin/quanpin_utils.h"
@@ -484,56 +485,224 @@ json::object QueryUserEntries(const std::string &dictionary, const json::object 
     const std::optional<int64_t> total = PageTotal(db.get(), from_where, bindings, request, error, total_ok);
     if (!total_ok)
         return Result(false, "查询用户词库失败：" + error);
+    // Fork：用简拼新增的条目显示用户输入的编码（typed_code），没记过的显示全拼 key。
+    const std::string columns = latin ? "key" : "CASE WHEN typed_code<>'' THEN typed_code ELSE key END";
     stmt = Prepare(
         db.get(),
-        "SELECT key,value,weight " + from_where + " ORDER BY updated_at DESC,key,value" + Paging::Sql(request), error);
+        "SELECT " + columns + ",value,weight " + from_where + " ORDER BY updated_at DESC,key,value" +
+            Paging::Sql(request),
+        error);
     if (!stmt || (!latin && !BindText(stmt.get(), 1, journal_kind)))
         return Result(false, "查询用户词库失败：" + error);
     return Paging::Read(stmt.get(), request, dictionary == "english", total);
 }
 
+// Fork：上游只接受完整全拼。这里全拼不合法时再按简拼读一次：不分隔就是纯简拼（nh），
+// 用 ' 分隔的每段是完整拼音或一个首字母（ni'h）。abbreviated 记下走的是不是这一条，
+// QueryChinese 据此决定查 key 还是查 jp。
 bool NormalizePinyin(const std::string &mode, const std::string &input, quanpin::Segments &segments,
-                     std::string &normalized, std::string &message)
+                     std::string &normalized, std::string &message, bool &abbreviated)
 {
     (void)mode;
+    abbreviated = false;
+    if (Validation::NormalizeFullPinyin(input, segments, normalized))
+        return true;
 
-    // 不检查 for mr.luck star
-    return true; 
+    abbreviated = true;
+    segments.clear();
+    normalized.clear();
+    std::string source = input;
+    std::transform(source.begin(), source.end(), source.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
 
-    if (!Validation::NormalizeFullPinyin(input, segments, normalized))
+    const auto &valid = quanpin::intact_pinyin_set();
+    const bool delimited = source.find('\'') != std::string::npos;
+    bool ok = !source.empty();
+    std::string current;
+    const auto flush = [&] {
+        if (current.empty() || (valid.count(current) == 0 && current.size() != 1))
+            ok = false;
+        else
+            segments.push_back(current);
+        current.clear();
+    };
+    for (const char ch : source)
     {
-        message = "全拼必须由拼音表中的完整音节组成，不能使用简拼";
+        if (ch == '\'')
+            flush();
+        else if (ch >= 'a' && ch <= 'z')
+        {
+            current.push_back(ch);
+            // 没写分隔符就是纯简拼，一个字母一段。
+            if (!delimited)
+                flush();
+        }
+        else
+            ok = false;
+    }
+    // 收尾只冲非空的段；以分隔符结尾（ni'）仍然是写坏了的。
+    if (!current.empty())
+        flush();
+    else if (delimited)
+        ok = false;
+    if (!ok || segments.empty())
+    {
+        segments.clear();
+        abbreviated = false;
+        message = "请输入全拼或简拼，例如 nihao 或 nh";
         return false;
     }
+    normalized = quanpin::join_segments(segments);
+    return true;
+}
+
+// Fork：上游只收完整全拼。这里放宽一步，简拼、简拼与全拼混写（nh、ni'h、nih）也收，
+// 按词里的每个字把简拼补成全拼再交给调用方：词库按音节数分表、简拼靠每段的首字母（jp 列）
+// 匹配，补全后的词条和手打全拼存进去的完全一样，打 nh、ni'h、nihao 都出得来。
+// 单字母的读音先查词库单字表，同首字母的多音字取词频最高的那个（重庆的 c 取 chong）；
+// 词库里没有的单字再退到注音引擎给的读音。补不出来时 message 已换成具体原因。
+// typed_code 收到用户输入的编码本身（nh），调用方记进日志给列表显示。
+bool ResolveAbbreviatedPinyin(const std::string &code, const std::string &word, quanpin::Segments &segments,
+                              std::string &normalized, std::string &message, std::string &typed_code)
+{
+    segments.clear();
+    normalized.clear();
+
+    // 简拼的一个字母要对上词里的一个字，词里夹着非汉字时对不上，仍按上游的规则拒绝。
+    if (!IsPureHanPhrase(word))
+        return false;
+
+    std::vector<std::string> characters;
+    try
+    {
+        for (auto it = word.begin(); it != word.end();)
+        {
+            const auto start = it;
+            utf8::next(it, word.end());
+            characters.emplace_back(start, it);
+        }
+    }
+    catch (...)
+    {
+        return false;
+    }
+
+    std::string error;
+    // 导入时调用方可能正开着写事务，所以这里另开一个连接只读单字表：RESERVED 锁下照常能读，
+    // 万一被挡住查不到，下面会退到注音引擎。
+    Db db = OpenDatabase("msime.db", error);
+    const Validation::PinyinReadings readings = [&](const std::string &character, char initial) {
+        std::vector<std::string> result;
+        Stmt stmt;
+        if (db)
+            stmt = Prepare(db.get(),
+                           "SELECT key FROM \"" + metasequoia::dictionary_format::quanpin_table(1, initial) +
+                               "\" WHERE value=?1 ORDER BY weight DESC",
+                           error);
+        if (stmt && BindText(stmt.get(), 1, character))
+        {
+            while (sqlite3_step(stmt.get()) == SQLITE_ROW)
+            {
+                const auto *text = sqlite3_column_text(stmt.get(), 0);
+                if (text != nullptr && text[0] != '\0')
+                    result.emplace_back(reinterpret_cast<const char *>(text));
+            }
+        }
+        if (!result.empty())
+            return result;
+
+        // 注音给的是没有分隔符的单个音节。
+        std::string annotated;
+        std::string annotate_message;
+        if (AnnotateHansToPinyin(character, annotated, annotate_message) && !annotated.empty() &&
+            annotated.find('\'') == std::string::npos && annotated.front() == initial)
+            result.push_back(annotated);
+        return result;
+    };
+
+    quanpin::Segments resolved;
+    std::string resolved_key;
+    typed_code.clear();
+    if (!Validation::NormalizeAbbreviatedPinyin(code, characters, readings, resolved, resolved_key, message, &typed_code))
+        return false;
+    segments = std::move(resolved);
+    normalized = std::move(resolved_key);
     return true;
 }
 
 bool ValidateChineseEntry(const std::string &mode, const std::string &code, const std::string &word,
-                          quanpin::Segments &segments, std::string &normalized, std::string &message)
+                          quanpin::Segments &segments, std::string &normalized, std::string &message,
+                          std::string *typed_code = nullptr)
 {
     (void)mode;
+    if (typed_code != nullptr)
+        typed_code->clear();
     if (word.empty())
     {
         message = "词条不能为空";
         return false;
     }
 
-    // 不检查 for mr.luck star
-    return true; 
-
     const size_t han_count = HelpcodeUtils::count_han_chars(word);
     if (!Validation::NormalizeFullPinyin(code, segments, normalized, han_count))
     {
         message = "全拼必须由拼音表中的完整音节组成，不能使用简拼";
-        return false;
+        std::string typed;
+        if (!ResolveAbbreviatedPinyin(code, word, segments, normalized, message, typed))
+            return false;
+        if (typed_code != nullptr)
+            *typed_code = std::move(typed);
+        return true;
     }
     if (han_count != segments.size())
     {
         message = "拼音音节数量必须与汉字数量一致（词 " + std::to_string(han_count) + " 字，拼音 " +
                   std::to_string(segments.size()) + " 音节）";
-        return false;
+        std::string typed;
+        if (!ResolveAbbreviatedPinyin(code, word, segments, normalized, message, typed))
+            return false;
+        if (typed_code != nullptr)
+            *typed_code = std::move(typed);
+        return true;
     }
     return true;
+}
+
+// Fork：用简拼新增的词条在列表里显示用户当时输入的编码（nh），而不是补全后的全拼（ni'hao）。
+// 查询词库表得到的是全拼，这里按全拼去用户词库日志里换成记下的原始编码；没记过、日志打不开
+// 或还没有这一列时原样返回。
+json::object ShowTypedPinyinCodes(json::object page)
+{
+    json::array &rows = page.at("rows").as_array();
+    if (rows.empty())
+        return page;
+    const std::string path = user_dictionary::default_user_db_path();
+    if (!std::filesystem::exists(string_to_wstring(path)))
+        return page;
+    std::string error;
+    Db journal = OpenUserDatabaseReadOnly(path, error);
+    if (!journal)
+        return page;
+    Stmt stmt = Prepare(journal.get(),
+                        "SELECT typed_code FROM user_dictionary_operations WHERE dictionary='pinyin' AND key=?1 "
+                        "AND value=?2 AND typed_code<>'' LIMIT 1",
+                        error);
+    if (!stmt)
+        return page;
+    for (auto &row : rows)
+    {
+        json::object &object = row.as_object();
+        sqlite3_reset(stmt.get());
+        sqlite3_clear_bindings(stmt.get());
+        if (!BindText(stmt.get(), 1, std::string(object.at("code").as_string())) ||
+            !BindText(stmt.get(), 2, std::string(object.at("word").as_string())) ||
+            sqlite3_step(stmt.get()) != SQLITE_ROW)
+            continue;
+        const auto *text = sqlite3_column_text(stmt.get(), 0);
+        if (text != nullptr)
+            object["code"] = json::value(std::string(reinterpret_cast<const char *>(text)));
+    }
+    return page;
 }
 
 bool EnsureEnglishSchema()
@@ -560,24 +729,35 @@ json::object QueryChinese(const std::string &mode, const std::string &search, co
         return Result(false, "打开拼音词库失败：" + error);
     quanpin::Segments segments;
     std::string normalized;
-    if (!search.empty() && !NormalizePinyin(mode, search, segments, normalized, error))
+    bool abbreviated = false;
+    if (!search.empty() && !NormalizePinyin(mode, search, segments, normalized, error, abbreviated))
         return Result(false, error);
 
     json::array rows;
     if (!normalized.empty())
     {
         const std::string table = quanpin::build_table_name(segments);
-        const std::string from_where = "FROM \"" + table + "\" WHERE key=?1";
+        // Fork：带简拼的查询（nh、ni'h）按每段首字母查 jp 列，再用 key 的匹配串收窄到写出来的那几段全拼，
+        // ni'h 只出 ni'hao，不把 na'hei 一并带出来。
+        const std::string from_where =
+            abbreviated ? "FROM \"" + table + "\" WHERE jp=?1 AND key LIKE ?2" : "FROM \"" + table + "\" WHERE key=?1";
+        const std::vector<std::string> bindings =
+            abbreviated ? std::vector<std::string>{quanpin::segments_to_jianpin(segments),
+                                                   Validation::BuildAbbreviatedPinyinPattern(segments)}
+                        : std::vector<std::string>{normalized};
         bool total_ok = true;
-        const std::optional<int64_t> total = PageTotal(db.get(), from_where, {normalized}, request, error, total_ok);
+        const std::optional<int64_t> total = PageTotal(db.get(), from_where, bindings, request, error, total_ok);
         if (!total_ok)
             return Result(false, "查询失败：" + error);
         Stmt stmt = Prepare(
             db.get(), "SELECT key,value,weight " + from_where + " ORDER BY weight DESC,value" + Paging::Sql(request),
             error);
-        if (!stmt || !BindText(stmt.get(), 1, normalized))
+        bool bound = static_cast<bool>(stmt);
+        for (size_t index = 0; bound && index < bindings.size(); ++index)
+            bound = BindText(stmt.get(), static_cast<int>(index + 1), bindings[index]);
+        if (!bound)
             return Result(false, "查询失败：" + error);
-        return Paging::Read(stmt.get(), request, false, total);
+        return ShowTypedPinyinCodes(Paging::Read(stmt.get(), request, false, total));
     }
     json::object result = Result(true, rows.empty() ? "没有找到词条" : "查询成功");
     result["rows"] = std::move(rows);
@@ -1838,7 +2018,9 @@ json::object MutateChinese(const json::object &request)
         return MutateLatin(request);
     quanpin::Segments segments;
     std::string key, error;
-    if (!ValidateChineseEntry(mode, code, word, segments, key, error))
+    // 用简拼新增时 typed 是用户输入的编码，记进日志给列表显示；全拼时为空。
+    std::string typed;
+    if (!ValidateChineseEntry(mode, code, word, segments, key, error, &typed))
         return Result(false, error);
     Db db = OpenDatabase("msime.db", error);
     if (!db)
@@ -1850,6 +2032,8 @@ json::object MutateChinese(const json::object &request)
             return Result(false, "词条已经存在");
         if (!InsertChineseWord(db.get(), segments, key, word, weight, error))
             return Result(false, "新增失败：" + error);
+        (void)user_dictionary::record_typed_code(user_dictionary::default_user_db_path(),
+                                                 user_dictionary::DictionaryKind::Pinyin, key, word, typed);
         NotifyImeServerClearDictCache();
         return Result(true, "词条新增成功");
     }
@@ -1903,6 +2087,9 @@ json::object MutateChinese(const json::object &request)
         else
             (void)user_dictionary::record_weight_edit(user_dictionary::default_user_db_path(),
                                                       user_dictionary::DictionaryKind::Pinyin, key, word, weight);
+        // 改回全拼就清除记下的简拼，列表跟着显示全拼。
+        (void)user_dictionary::record_typed_code(user_dictionary::default_user_db_path(),
+                                                 user_dictionary::DictionaryKind::Pinyin, key, word, typed);
         NotifyImeServerClearDictCache();
     }
     return Result(ok, ok ? "词条修改成功" : "修改失败：" + std::string(sqlite3_errmsg(db.get())));

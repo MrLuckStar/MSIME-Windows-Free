@@ -8,6 +8,7 @@
 #include <sqlite3.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -30,6 +31,99 @@ TEST_CASE(DictionaryFullPinyinValidationRejectsAbbreviatedSyllables)
     REQUIRE(!SettingsDictionary::Validation::NormalizeFullPinyin("nh", segments, normalized));
     REQUIRE(!SettingsDictionary::Validation::NormalizeFullPinyin("ni'h", segments, normalized));
     REQUIRE(!SettingsDictionary::Validation::NormalizeFullPinyin("ni'", segments, normalized));
+}
+
+// Fork：简拼、简拼与全拼混写按词里的每个字补成全拼；NormalizeFullPinyin 本身照旧只认完整音节。
+TEST_CASE(DictionaryAbbreviatedPinyinCompletesInitialsFromTheCharacters)
+{
+    using SettingsDictionary::Validation::NormalizeAbbreviatedPinyin;
+    const SettingsDictionary::Validation::PinyinReadings readings = [](const std::string &character, char initial) {
+        std::vector<std::string> all;
+        if (character == "你")
+            all = {"ni"};
+        else if (character == "好")
+            all = {"hao"};
+        else if (character == "重")
+            all = {"zhong", "chong"};
+        else if (character == "庆")
+            all = {"qing"};
+        else if (character == "爱")
+            all = {"ai"};
+        else if (character == "啊")
+            all = {"a"};
+        else if (character == "西")
+            all = {"xi"};
+        else if (character == "安")
+            all = {"an"};
+        std::vector<std::string> matched;
+        for (const auto &syllable : all)
+            if (syllable.front() == initial)
+                matched.push_back(syllable);
+        return matched;
+    };
+
+    quanpin::Segments segments;
+    std::string normalized;
+    std::string message;
+    const std::vector<std::string> nihao = {"你", "好"};
+
+    REQUIRE(NormalizeAbbreviatedPinyin("nh", nihao, readings, segments, normalized, message));
+    REQUIRE_EQ(normalized, std::string("ni'hao"));
+    REQUIRE(NormalizeAbbreviatedPinyin("ni'h", nihao, readings, segments, normalized, message));
+    REQUIRE_EQ(normalized, std::string("ni'hao"));
+    REQUIRE(NormalizeAbbreviatedPinyin("nih", nihao, readings, segments, normalized, message));
+    REQUIRE_EQ(normalized, std::string("ni'hao"));
+    REQUIRE(NormalizeAbbreviatedPinyin("nihao", nihao, readings, segments, normalized, message));
+    REQUIRE_EQ(normalized, std::string("ni'hao"));
+    // 存进去的分表和简拼首字母与手打全拼的词条一样。
+    REQUIRE_EQ(quanpin::build_table_name(segments), std::string("tbl_2_n"));
+    REQUIRE_EQ(quanpin::segments_to_jianpin(segments), std::string("nh"));
+
+    // 首字母对得上的读音才取：重庆的 c 是 chong，z 是 zhong。
+    const std::vector<std::string> chongqing = {"重", "庆"};
+    REQUIRE(NormalizeAbbreviatedPinyin("cq", chongqing, readings, segments, normalized, message));
+    REQUIRE_EQ(normalized, std::string("chong'qing"));
+    REQUIRE(NormalizeAbbreviatedPinyin("zq", chongqing, readings, segments, normalized, message));
+    REQUIRE_EQ(normalized, std::string("zhong'qing"));
+    REQUIRE(NormalizeAbbreviatedPinyin("chong'q", chongqing, readings, segments, normalized, message));
+    REQUIRE_EQ(normalized, std::string("chong'qing"));
+
+    // a、o、e 自己就是音节，写成一段时同样按这个字的读音补：爱补成 ai，啊还是 a。
+    const std::vector<std::string> ai_a = {"爱", "啊"};
+    REQUIRE(NormalizeAbbreviatedPinyin("aa", ai_a, readings, segments, normalized, message));
+    REQUIRE_EQ(normalized, std::string("ai'a"));
+
+    // 不带分隔符时先按尽量少的简拼段切：两个字的 xian 是 xi'an，不是 xia'n。
+    const std::vector<std::string> xian = {"西", "安"};
+    REQUIRE(NormalizeAbbreviatedPinyin("xian", xian, readings, segments, normalized, message));
+    REQUIRE_EQ(normalized, std::string("xi'an"));
+
+    // typed 是用户输入的编码本身：统一小写，空格当作音节分隔符。
+    std::string typed = "stale";
+    REQUIRE(NormalizeAbbreviatedPinyin("NH", nihao, readings, segments, normalized, message, &typed));
+    REQUIRE_EQ(typed, std::string("nh"));
+    REQUIRE(NormalizeAbbreviatedPinyin("NI H", nihao, readings, segments, normalized, message, &typed));
+    REQUIRE_EQ(typed, std::string("ni'h"));
+    REQUIRE(!NormalizeAbbreviatedPinyin("zh", nihao, readings, segments, normalized, message, &typed));
+    REQUIRE(typed.empty());
+
+    // 查询框带简拼时的匹配串：简拼段后面的字母交给 %，整段拼音原样，所以 n'h 能配上 ni'hao。
+    using SettingsDictionary::Validation::BuildAbbreviatedPinyinPattern;
+    REQUIRE_EQ(BuildAbbreviatedPinyinPattern({"n", "h"}), std::string("n%'h%"));
+    REQUIRE_EQ(BuildAbbreviatedPinyinPattern({"ni", "h"}), std::string("ni'h%"));
+    REQUIRE_EQ(BuildAbbreviatedPinyinPattern({"n", "hao"}), std::string("n%'hao%"));
+    REQUIRE_EQ(BuildAbbreviatedPinyinPattern({"z", "h", "r", "m", "g", "h", "g"}), std::string("z%'h%'r%'m%'g%'h%'g%"));
+
+    // 对不上的拒绝，并说明是哪一种对不上。
+    REQUIRE(!NormalizeAbbreviatedPinyin("nh", {"你"}, readings, segments, normalized, message));
+    REQUIRE(message.find("一字一段") != std::string::npos);
+    REQUIRE(!NormalizeAbbreviatedPinyin("zh", nihao, readings, segments, normalized, message));
+    REQUIRE(message.find("没有以") != std::string::npos);
+    REQUIRE(!NormalizeAbbreviatedPinyin("ni'hh", nihao, readings, segments, normalized, message));
+    REQUIRE(message.find("不是完整拼音") != std::string::npos);
+    REQUIRE(!NormalizeAbbreviatedPinyin("n2h", nihao, readings, segments, normalized, message));
+    REQUIRE(!NormalizeAbbreviatedPinyin("", nihao, readings, segments, normalized, message));
+    REQUIRE(!NormalizeAbbreviatedPinyin("nh", {}, readings, segments, normalized, message));
 }
 
 TEST_CASE(DictionaryFullPinyinPicksSegmentationMatchingSyllableCount)
@@ -790,6 +884,138 @@ TEST_CASE(HansImportIntoWubiWritesDerivedCodesAtTheWubiWeight)
     REQUIRE_EQ(again.at("ok").as_bool(), false);
     const std::string again_message = std::string(again.at("message").as_string());
     REQUIRE(again_message.find("跳过 3 条（已存在）") != std::string::npos);
+}
+
+// Fork：设置页新增词条时简拼、简拼与全拼混写也收，存进去的是补全后的全拼，查询框打
+// nh、ni'h、nihao 都查得到；列表显示的是用户输入的编码（nh），拿它去改、删都找得到词条；
+// 补不出来、词里夹着非汉字的照旧拒绝。
+TEST_CASE(QuanpinCreateAcceptsAbbreviatedPinyinAndStoresFullSyllables)
+{
+    const ScopedTempDir dir(L"msime-quanpin-abbreviated-create");
+    const ScopedDataDir scoped(dir.path());
+    sqlite3 *raw = nullptr;
+    REQUIRE_EQ(sqlite3_open(test::Utf8(dir.path() / L"msime.db").c_str(), &raw), SQLITE_OK);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    // 单字表按首字母分表；重在 c 表里 chong 的词频比 chang 高，补全取它。
+    REQUIRE_EQ(sqlite3_exec(db.get(),
+                            "CREATE TABLE tbl_1_n(key TEXT NOT NULL,jp TEXT NOT NULL,value TEXT NOT NULL,"
+                            "weight INTEGER NOT NULL,UNIQUE(key,value));"
+                            "INSERT INTO tbl_1_n VALUES('ni','n','你',200);"
+                            "CREATE TABLE tbl_1_h(key TEXT NOT NULL,jp TEXT NOT NULL,value TEXT NOT NULL,"
+                            "weight INTEGER NOT NULL,UNIQUE(key,value));"
+                            "INSERT INTO tbl_1_h VALUES('hao','h','好',200);"
+                            "CREATE TABLE tbl_1_c(key TEXT NOT NULL,jp TEXT NOT NULL,value TEXT NOT NULL,"
+                            "weight INTEGER NOT NULL,UNIQUE(key,value));"
+                            "INSERT INTO tbl_1_c VALUES('chang','c','重',90);"
+                            "INSERT INTO tbl_1_c VALUES('chong','c','重',100);"
+                            "CREATE TABLE tbl_1_q(key TEXT NOT NULL,jp TEXT NOT NULL,value TEXT NOT NULL,"
+                            "weight INTEGER NOT NULL,UNIQUE(key,value));"
+                            "INSERT INTO tbl_1_q VALUES('qing','q','庆',200);"
+                            "CREATE TABLE tbl_2_n(key TEXT NOT NULL,jp TEXT NOT NULL,value TEXT NOT NULL,"
+                            "weight INTEGER NOT NULL,UNIQUE(key,value));"
+                            "CREATE TABLE tbl_2_c(key TEXT NOT NULL,jp TEXT NOT NULL,value TEXT NOT NULL,"
+                            "weight INTEGER NOT NULL,UNIQUE(key,value));"
+                            "CREATE TABLE tbl_2_s(key TEXT NOT NULL,jp TEXT NOT NULL,value TEXT NOT NULL,"
+                            "weight INTEGER NOT NULL,UNIQUE(key,value));",
+                            nullptr, nullptr, nullptr),
+                   SQLITE_OK);
+
+    const auto create = [](const char *code, const char *word) {
+        return SettingsDictionary::HandleRequest(
+            {{"dictionary", "quanpin"}, {"action", "create"}, {"code", code}, {"word", word}, {"weight", 10}});
+    };
+    const auto rows_for = [](const char *code) {
+        const auto response =
+            SettingsDictionary::HandleRequest({{"dictionary", "quanpin"}, {"action", "query"}, {"code", code}});
+        REQUIRE(response.at("ok").as_bool());
+        std::vector<std::string> rows;
+        for (const auto &row : response.at("rows").as_array())
+            rows.push_back(std::string(row.as_object().at("word").as_string()) + "|" +
+                           std::string(row.as_object().at("code").as_string()));
+        return rows;
+    };
+
+    const auto user_rows = [] {
+        const auto response =
+            SettingsDictionary::HandleRequest({{"dictionary", "quanpin"}, {"action", "query"}, {"scope", "user"}});
+        REQUIRE(response.at("ok").as_bool());
+        std::vector<std::string> rows;
+        for (const auto &row : response.at("rows").as_array())
+            rows.push_back(std::string(row.as_object().at("word").as_string()) + "|" +
+                           std::string(row.as_object().at("code").as_string()));
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    };
+    const auto mutate = [](const char *action, const char *old_code, const char *old_word, const char *code,
+                           const char *word) {
+        return SettingsDictionary::HandleRequest({{"dictionary", "quanpin"},
+                                                  {"action", action},
+                                                  {"oldCode", old_code},
+                                                  {"oldWord", old_word},
+                                                  {"code", code},
+                                                  {"word", word},
+                                                  {"weight", 10}});
+    };
+
+    REQUIRE(create("nh", "你好").at("ok").as_bool());
+    REQUIRE_EQ(CountRows(db.get(), "SELECT count(*) FROM tbl_2_n WHERE key='ni''hao' AND jp='nh' AND value='你好'"), 1);
+    // 词库里存的是全拼，搜索结果和默认列表显示的是用户输入的简拼。
+    REQUIRE_EQ(rows_for("nh"), std::vector<std::string>{"你好|nh"});
+    REQUIRE_EQ(rows_for("ni'h"), std::vector<std::string>{"你好|nh"});
+    REQUIRE_EQ(rows_for("nihao"), std::vector<std::string>{"你好|nh"});
+    REQUIRE_EQ(user_rows(), std::vector<std::string>{"你好|nh"});
+
+    // 同首字母的多音字取词库里词频高的读音；补全后与已有词条相同就按重复处理。
+    REQUIRE(create("cq", "重庆").at("ok").as_bool());
+    REQUIRE_EQ(CountRows(db.get(), "SELECT count(*) FROM tbl_2_c WHERE key='chong''qing' AND jp='cq'"), 1);
+    const auto duplicate = create("c'qing", "重庆");
+    REQUIRE(!duplicate.at("ok").as_bool());
+    REQUIRE_EQ(Message(duplicate), std::string("词条已经存在"));
+    // 全拼新增的照旧显示全拼。
+    REQUIRE(create("shijie", "世界").at("ok").as_bool());
+    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shijie", "你好|nh", "重庆|cq"}));
+
+    // 拿列表显示的编码去改权重、改成全拼、删除，都按全拼找得到词条。
+    REQUIRE(mutate("update", "cq", "重庆", "cq", "重庆").at("ok").as_bool());
+    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shijie", "你好|nh", "重庆|cq"}));
+    REQUIRE(mutate("update", "nh", "你好", "nihao", "你好").at("ok").as_bool());
+    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shijie", "你好|nihao", "重庆|cq"}));
+    REQUIRE(mutate("delete", "cq", "重庆", "cq", "重庆").at("ok").as_bool());
+    REQUIRE_EQ(CountRows(db.get(), "SELECT count(*) FROM tbl_2_c"), 0);
+    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shijie", "你好|nihao"}));
+
+    // 补不出来的拒绝；词里夹着非汉字时简拼对不上字，仍按上游的规则拒绝。
+    REQUIRE(!create("zh", "你好").at("ok").as_bool());
+    REQUIRE(!create("nh", "你").at("ok").as_bool());
+    REQUIRE(!create("nh", "你1好").at("ok").as_bool());
+    REQUIRE_EQ(CountRows(db.get(), "SELECT count(*) FROM tbl_2_n"), 1);
+    user_dictionary::close_default_user_database();
+}
+
+// Fork：用简拼新增时记下的原始编码不会被调频清掉，这正是不能借用 display 列的原因。
+TEST_CASE(UserJournalKeepsTypedPinyinCodeAcrossFrequencyTuning)
+{
+    const ScopedTempDir dir(L"msime-typed-pinyin-code");
+    const ScopedDataDir scoped(dir.path());
+    const std::string journal = user_dictionary::default_user_db_path();
+    REQUIRE(user_dictionary::record_user_insert(journal, user_dictionary::DictionaryKind::Pinyin, "ni'hao", "你好", 10, ""));
+    REQUIRE(user_dictionary::record_typed_code(journal, user_dictionary::DictionaryKind::Pinyin, "ni'hao", "你好", "nh"));
+
+    // 自动调频照常改权重，记下的编码还在。
+    REQUIRE(user_dictionary::record_upsert(journal, user_dictionary::DictionaryKind::Pinyin, "ni'hao", "你好", 20, ""));
+    sqlite3 *raw = nullptr;
+    REQUIRE_EQ(sqlite3_open(journal.c_str(), &raw), SQLITE_OK);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    REQUIRE_EQ(CountRows(db.get(), "SELECT count(*) FROM user_dictionary_operations WHERE key='ni''hao' AND "
+                                   "value='你好' AND weight=20 AND typed_code='nh' AND user_inserted=1"),
+               1);
+
+    // 改回全拼时清除；别的词条不受影响。
+    REQUIRE(user_dictionary::record_typed_code(journal, user_dictionary::DictionaryKind::Pinyin, "ni'hao", "你好", ""));
+    REQUIRE_EQ(CountRows(db.get(), "SELECT count(*) FROM user_dictionary_operations WHERE key='ni''hao' AND "
+                                   "value='你好' AND typed_code=''"),
+               1);
+    user_dictionary::close_default_user_database();
 }
 
 TEST_CASE(HansImportIntoWubiIgnoresUserCharCodesAndAcceptsExtensionHan)

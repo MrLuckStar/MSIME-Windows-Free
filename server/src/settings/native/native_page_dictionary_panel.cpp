@@ -1401,12 +1401,13 @@ void DictionaryPanel::SetDictionary(const std::string &dictionary)
     const bool latin = dictionary_ == "latin";
     search_->SetText(L"");
     search_->SetPlaceholder(english   ? L"输入英文前缀，例如 meta"
-                            : quanpin ? L"输入完整全拼，例如 nihao"
+                            : quanpin ? L"输入全拼或简拼，例如 nihao / nh"
                             : latin   ? L"输入要敲的字母前缀，例如 txu"
                                       : L"输入五笔编码前缀");
     hint_->SetText(
         english ? L"按英文前缀查询；批量导入格式为：单词<Tab>显示内容<Tab>权重（兼容无权重的两列文件）"
-        : quanpin ? L"全拼新增会校验拼音合法性、汉字数量和重复词条；批量导入格式为：词语<Tab>全拼[<Tab>权重]（兼容 "
+        : quanpin ? L"新增会校验拼音合法性、汉字数量和重复词条；编码可写全拼、简拼或两者混写（nihao、nh、ni'h），"
+                    L"简拼按词里每个字的读音补成全拼保存；批量导入格式为：词语<Tab>拼音[<Tab>权重]（兼容 "
                     L"Rime userdb.txt / dict.yaml，全拼可用空格或 ' 分音节；含英文字母的词自动按字母词导入）。"
                     L"权重列按文件内的高低换算成 10～1000，没写权重的记 10"
         : latin

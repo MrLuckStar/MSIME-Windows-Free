@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <functional>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 namespace SettingsDictionary::Validation
@@ -22,6 +24,45 @@ const std::string &PreferredWubiCode(const WubiCharCodes &char_codes, const std:
     static const std::string kEmpty;
     const auto found = char_codes.find(ch);
     return found == char_codes.end() ? kEmpty : found->second;
+}
+
+bool SplitPinyinSlots(const std::string &source, std::size_t count, quanpin::Segments &pieces)
+{
+    const auto &valid = quanpin::intact_pinyin_set();
+    const std::size_t total = source.size();
+    // 简拼段越少越优先：budget 是还允许几个单字母段，先按 0 个试，不行再放宽。
+    const std::function<bool(std::size_t, std::size_t, std::size_t)> solve =
+        [&](std::size_t start, std::size_t left, std::size_t budget) {
+            if (left == 0)
+                return start == total;
+            if (total - start < left)
+                return false;
+            // 最长的音节是 zhuang、chuang，6 个字母。
+            for (std::size_t length = (std::min)(std::size_t{6}, total - start); length >= 2; --length)
+            {
+                if (valid.count(source.substr(start, length)) != 0)
+                {
+                    pieces.push_back(source.substr(start, length));
+                    if (solve(start + length, left - 1, budget))
+                        return true;
+                    pieces.pop_back();
+                }
+            }
+            if (budget == 0)
+                return false;
+            pieces.push_back(source.substr(start, 1));
+            if (solve(start + 1, left - 1, budget - 1))
+                return true;
+            pieces.pop_back();
+            return false;
+        };
+    for (std::size_t abbreviated = 0; abbreviated <= count; ++abbreviated)
+    {
+        pieces.clear();
+        if (solve(0, count, abbreviated))
+            return true;
+    }
+    return false;
 }
 } // namespace
 
@@ -176,6 +217,107 @@ bool NormalizeFullPinyin(const std::string &input, quanpin::Segments &segments, 
         segment = quanpin::canonical_umlaut_spelling(std::move(segment));
     normalized = quanpin::join_segments(segments);
     return true;
+}
+
+bool NormalizeAbbreviatedPinyin(const std::string &input, const std::vector<std::string> &characters,
+                                const PinyinReadings &readings, quanpin::Segments &segments, std::string &normalized,
+                                std::string &message, std::string *typed)
+{
+    segments.clear();
+    normalized.clear();
+    message.clear();
+    if (typed != nullptr)
+        typed->clear();
+    if (characters.empty())
+    {
+        message = "词条不能为空";
+        return false;
+    }
+
+    // 与 NormalizeFullPinyin 同样清洗：空格当音节分隔，统一小写。
+    std::string source;
+    std::istringstream stream(input);
+    for (std::string part; stream >> part;)
+    {
+        if (!source.empty() && source.back() != '\'' && part.front() != '\'')
+            source.push_back('\'');
+        source += part;
+    }
+    std::transform(source.begin(), source.end(), source.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+
+    const auto &valid = quanpin::intact_pinyin_set();
+    const auto is_letter = [](char ch) { return ch >= 'a' && ch <= 'z'; };
+    const bool malformed = source.empty() || source.front() == '\'' || source.back() == '\'' ||
+                           source.find("''") != std::string::npos ||
+                           !std::all_of(source.begin(), source.end(),
+                                        [&](char ch) { return ch == '\'' || is_letter(ch); });
+    if (malformed)
+    {
+        message = "编码只能由拼音字母组成，音节之间可以用 ' 或空格分开";
+        return false;
+    }
+
+    // 写了分隔符就按分隔符切，每一段正好对应一个字。
+    quanpin::Segments pieces;
+    bool split_ok = true;
+    if (source.find('\'') != std::string::npos)
+        pieces = quanpin::split_segments(source);
+    else
+        split_ok = SplitPinyinSlots(source, characters.size(), pieces);
+    if (!split_ok || pieces.size() != characters.size())
+    {
+        message = "编码要一字一段，每段是完整拼音或一个首字母（词 " + std::to_string(characters.size()) +
+                  " 字，编码 " + std::to_string(pieces.size()) + " 段）";
+        return false;
+    }
+
+    for (std::size_t i = 0; i < pieces.size(); ++i)
+    {
+        std::string syllable = pieces[i];
+        // 单字母的一律按这个字的读音补：a、o、e 自己是音节，但写成一段时说的是这个字读音的首字母。
+        if (syllable.size() == 1 || valid.count(syllable) == 0)
+        {
+            if (syllable.size() != 1)
+            {
+                message = "「" + syllable + "」不是完整拼音；简拼一次只写一个首字母";
+                return false;
+            }
+            syllable.clear();
+            for (const std::string &candidate : readings(characters[i], pieces[i][0]))
+            {
+                if (!candidate.empty() && candidate.front() == pieces[i][0])
+                {
+                    syllable = candidate;
+                    break;
+                }
+            }
+            if (syllable.empty())
+            {
+                message = "「" + characters[i] + "」没有以 " + pieces[i] + " 开头的读音，请改写全拼";
+                return false;
+            }
+        }
+        segments.push_back(quanpin::canonical_umlaut_spelling(std::move(syllable)));
+    }
+    normalized = quanpin::join_segments(segments);
+    if (typed != nullptr)
+        *typed = source;
+    return true;
+}
+
+std::string BuildAbbreviatedPinyinPattern(const quanpin::Segments &segments)
+{
+    std::string pattern;
+    for (std::size_t i = 0; i < segments.size(); ++i)
+    {
+        pattern += segments[i];
+        // 单字母是简拼，% 吃掉这个音节剩下的字母；整段拼音后面只能接分隔符或结尾。
+        if (segments[i].size() == 1 && i + 1 < segments.size())
+            pattern += "%";
+        pattern += i + 1 < segments.size() ? '\'' : '%';
+    }
+    return pattern;
 }
 
 bool ShouldSkipImportLine(const std::string &line, bool &in_yaml_header)

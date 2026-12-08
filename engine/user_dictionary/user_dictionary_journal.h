@@ -89,6 +89,10 @@ bool record_delete(const std::string &user_db_path, DictionaryKind kind, const s
                    const std::string &value);
 bool is_user_inserted(const std::string &user_db_path, DictionaryKind kind, const std::string &key,
                       const std::string &value);
+// Fork：记下用户在设置页新增这个词条时输入的编码（简拼 nh），词条本身仍按全拼（ni'hao）存放；
+// 设置页的列表显示这一列，为空时显示 key。传空串即清除。
+bool record_typed_code(const std::string &user_db_path, DictionaryKind kind, const std::string &key,
+                       const std::string &value, const std::string &typed_code);
 // 该键下是否有用户留下的权重（调频或造词的 upsert，不看具体词）。删除记录不算：
 // 它表达的是「不要这个词」，不是对这组读音的偏好。
 bool has_user_upsert_for_key(const std::string &user_db_path, DictionaryKind kind, const std::string &key);
