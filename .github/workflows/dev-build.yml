@@ -215,7 +215,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/ci/test-server.ps1 -ServerRoot server -StagingRoot "$env:RUNNER_TEMP/product-data" -BuildDir build-release
+        run: ./scripts/ci/test-server.ps1 -ServerRoot server -StagingRoot "$env:RUNNER_TEMP/product-data" -BuildDir build-release -TimeoutSeconds 600
       # uiAccess=true is ignored without a signature, so the manifest goes in before upload and
       # the whole payload gets signed in the package job.
       - name: Embed the Server uiAccess manifest
