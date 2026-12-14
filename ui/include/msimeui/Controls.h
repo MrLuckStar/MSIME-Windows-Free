@@ -633,6 +633,11 @@ class CandidateList : public Visual
         float fontSize = 16.0f;
         float labelFontSize = 12.8f;
         float annotationFontSize = 16.0f;
+        // Font of Item::translation. Empty uses fontFamily; it shares
+        // fallbackFontFamilies. A size <= 0 is 78% of fontSize. An explicit
+        // size also counts towards UniformRowHeight().
+        std::wstring translationFontFamily;
+        float translationFontSize = 0.0f;
         float cornerRadius = 4.0f;
         // Radius for item corners that sit on the list's own corners, so a
         // fill inside an inset rounded frame follows the frame's R there.
@@ -681,6 +686,12 @@ class CandidateList : public Visual
         D2D1_COLOR_F rowFillHover = D2D1::ColorF(0x343434);
         D2D1_COLOR_F rowFillPressed = D2D1::ColorF(0x353535);
         D2D1_COLOR_F rowFillSelected = D2D1::ColorF(0x3E3E3E, 0.725f);
+        // "first" is the selected row (CSS `.first`), wherever the selection is.
+        // firstTextColor (alpha > 0) recolors its label, text and annotation
+        // regardless of the fill; firstBackground = false drops the selected
+        // fill and bar while hover/pressed feedback stays.
+        D2D1_COLOR_F firstTextColor = D2D1::ColorF(0, 0.0f);
+        bool firstBackground = true;
         // Text/label colors for the selected (and pressed) row. Alpha 0 keeps
         // the normal textColor/labelColor; skins that fill the selected row
         // with an opaque accent set these to the contrasting color (e.g. white
@@ -778,6 +789,8 @@ class CandidateList : public Visual
     };
 
     float MeasureTextHeight(const std::wstring &text, float fontSize, float width) const;
+    float MeasureTextHeight(const std::wstring &text, float fontSize, float width,
+                            const std::wstring &fontFamily) const;
     ItemGeometry MeasureItem(size_t index, float width) const;
     // The layout Render draws `text` with in `box`. Layouts are kept across
     // frames by text, size and box rather than by item: a selection move or a
@@ -787,22 +800,25 @@ class CandidateList : public Visual
                                                             const std::wstring &text, float fontSize, const RectF &box);
     size_t HitTestItem(const PointF &point) const;
     float EstimateTextWidth(const std::wstring &text, float fontSize) const;
+    float EstimateTextWidth(const std::wstring &text, float fontSize, const std::wstring &fontFamily) const;
     RectF ItemRect(size_t index) const;
     const std::wstring &ResolvedFontFamily() const;
+    const std::wstring &ResolvedTranslationFontFamily() const;
+    float TranslationFontSize() const;
     // Results of EstimateTextWidth / MeasureTextHeight. A frame measures the
     // list several times (natural size, sticky size, arrange at the final
     // width) and each measurement used to build a fresh DirectWrite layout per
     // string; the metrics depend only on the text, size, width and font, so
-    // they are memoized until the font changes.
-    bool LookupTextMetric(wchar_t kind, const std::wstring &text, float fontSize, float width, float &value) const;
-    void StoreTextMetric(wchar_t kind, const std::wstring &text, float fontSize, float width, float value) const;
+    // they are memoized by all four.
+    bool LookupTextMetric(wchar_t kind, const std::wstring &fontFamily, const std::wstring &text, float fontSize,
+                          float width, float &value) const;
+    void StoreTextMetric(wchar_t kind, const std::wstring &fontFamily, const std::wstring &text, float fontSize,
+                         float width, float value) const;
 
     std::vector<Item> items_;
     std::vector<ItemGeometry> itemGeometry_;
     mutable std::unordered_map<std::wstring, float> textMetricCache_;
-    mutable std::wstring textMetricFamily_;
     std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<IDWriteTextLayout>> textLayoutCache_;
-    std::wstring textLayoutFamily_;
     float layoutWidth_ = 0.0f;
     Appearance appearance_{};
     Orientation orientation_ = Orientation::Vertical;

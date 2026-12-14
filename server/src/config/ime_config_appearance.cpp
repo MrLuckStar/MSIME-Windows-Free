@@ -137,6 +137,38 @@ bool SetConfiguredCandidateWindowPreeditFontSize(int font_size)
     return true;
 }
 
+const std::string &GetConfiguredCandidateTranslationFont()
+{
+    return g_candidate_translation_font;
+}
+
+bool SetConfiguredCandidateTranslationFont(const std::string &font)
+{
+    // 空串表示跟随候选窗主字体。
+    if (font.size() > 64)
+        return false;
+    if (!WriteConfiguredValue("appearance", "translation_font", EscapeTomlBasicString(font)))
+        return false;
+    g_candidate_translation_font = font;
+    return true;
+}
+
+int GetConfiguredCandidateTranslationFontSize()
+{
+    return g_candidate_translation_font_size;
+}
+
+bool SetConfiguredCandidateTranslationFontSize(int font_size)
+{
+    // 0 表示自动。
+    if (font_size != 0 && (font_size < kCandidateTranslationFontSizeMin || font_size > kCandidateFontSizeMax))
+        return false;
+    if (!WriteConfiguredValue("appearance", "translation_font_size", std::to_string(font_size)))
+        return false;
+    g_candidate_translation_font_size = font_size;
+    return true;
+}
+
 namespace
 {
 bool IsValidCandidateTextColor(const std::string &color)
@@ -153,6 +185,16 @@ bool IsValidCandidateTextColor(const std::string &color)
     }
     return true;
 }
+bool SetTextColor(const char *key, const std::string &color, std::string &configured)
+{
+    const std::string normalized = color.empty() ? "auto" : color;
+    if (!IsValidCandidateTextColor(normalized))
+        return false;
+    if (!WriteConfiguredValue("appearance", key, EscapeTomlBasicString(normalized)))
+        return false;
+    configured = normalized;
+    return true;
+}
 } // namespace
 
 const std::string &GetConfiguredCandidateTextColor()
@@ -162,12 +204,29 @@ const std::string &GetConfiguredCandidateTextColor()
 
 bool SetConfiguredCandidateTextColor(const std::string &color)
 {
-    const std::string normalized = color.empty() ? "auto" : color;
-    if (!IsValidCandidateTextColor(normalized))
+    return SetTextColor("cand_text_color", color, g_candidate_text_color);
+}
+
+const std::string &GetConfiguredFirstCandidateTextColor()
+{
+    return g_first_candidate_text_color;
+}
+
+bool SetConfiguredFirstCandidateTextColor(const std::string &color)
+{
+    return SetTextColor("first_candidate_text_color", color, g_first_candidate_text_color);
+}
+
+bool GetConfiguredFirstCandidateBackground()
+{
+    return g_first_candidate_background;
+}
+
+bool SetConfiguredFirstCandidateBackground(bool enabled)
+{
+    if (!WriteConfiguredValue("appearance", "first_candidate_background", enabled ? "true" : "false"))
         return false;
-    if (!WriteConfiguredValue("appearance", "cand_text_color", EscapeTomlBasicString(normalized)))
-        return false;
-    g_candidate_text_color = normalized;
+    g_first_candidate_background = enabled;
     return true;
 }
 
