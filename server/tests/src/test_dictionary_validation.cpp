@@ -973,16 +973,16 @@ TEST_CASE(QuanpinCreateAcceptsAbbreviatedPinyinAndStoresFullSyllables)
     REQUIRE_EQ(Message(duplicate), std::string("词条已经存在"));
     // 全拼新增的照旧显示全拼。
     REQUIRE(create("shijie", "世界").at("ok").as_bool());
-    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shijie", "你好|nh", "重庆|cq"}));
+    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shi'jie", "你好|nh", "重庆|cq"}));
 
     // 拿列表显示的编码去改权重、改成全拼、删除，都按全拼找得到词条。
     REQUIRE(mutate("update", "cq", "重庆", "cq", "重庆").at("ok").as_bool());
-    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shijie", "你好|nh", "重庆|cq"}));
+    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shi'jie", "你好|nh", "重庆|cq"}));
     REQUIRE(mutate("update", "nh", "你好", "nihao", "你好").at("ok").as_bool());
-    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shijie", "你好|nihao", "重庆|cq"}));
+    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shi'jie", "你好|ni'hao", "重庆|cq"}));
     REQUIRE(mutate("delete", "cq", "重庆", "cq", "重庆").at("ok").as_bool());
     REQUIRE_EQ(CountRows(db.get(), "SELECT count(*) FROM tbl_2_c"), 0);
-    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shijie", "你好|nihao"}));
+    REQUIRE_EQ(user_rows(), (std::vector<std::string>{"世界|shi'jie", "你好|ni'hao"}));
 
     // 补不出来的拒绝；词里夹着非汉字时简拼对不上字，仍按上游的规则拒绝。
     REQUIRE(!create("zh", "你好").at("ok").as_bool());
